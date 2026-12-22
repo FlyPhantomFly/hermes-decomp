@@ -1,5 +1,5 @@
 use crate::ir::{AssignTarget, Binding, BlockId, Statement, CFG};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DefSite {
@@ -94,7 +94,8 @@ impl ReachingDefs {
 }
 
 fn compute_gen(cfg: &CFG, block_id: BlockId) -> HashSet<DefSite> {
-    let mut gen = HashSet::new();
+    // The last definition of each register is the one that leaves the block.
+    let mut last: HashMap<u32, DefSite> = HashMap::new();
     if let Some(block) = cfg.get(block_id) {
         for (i, stmt) in block.statements.iter().enumerate() {
             if let Statement::Assign {
@@ -102,38 +103,41 @@ fn compute_gen(cfg: &CFG, block_id: BlockId) -> HashSet<DefSite> {
                 ..
             } = stmt
             {
-                // Remove any earlier def of same register in this block
-                gen.retain(|d: &DefSite| d.register != *r);
-                gen.insert(DefSite {
-                    block: block_id,
-                    stmt_index: i,
-                    register: *r,
-                });
+                last.insert(
+                    *r,
+                    DefSite {
+                        block: block_id,
+                        stmt_index: i,
+                        register: *r,
+                    },
+                );
             }
         }
     }
-    gen
+    last.into_values().collect()
 }
 
 fn compute_kill(cfg: &CFG, block_id: BlockId, reaching: &HashSet<DefSite>) -> HashSet<DefSite> {
-    let mut kill = HashSet::new();
-    if let Some(block) = cfg.get(block_id) {
-        for stmt in &block.statements {
-            if let Statement::Assign {
+    let Some(block) = cfg.get(block_id) else {
+        return HashSet::new();
+    };
+    let written: HashSet<u32> = block
+        .statements
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Statement::Assign {
                 target: AssignTarget::Binding(Binding::Register(r)),
                 ..
-            } = stmt
-            {
-                // Kill all reaching defs of this register from other blocks
-                for def in reaching {
-                    if def.register == *r && def.block != block_id {
-                        kill.insert(*def);
-                    }
-                }
-            }
-        }
-    }
-    kill
+            } => Some(*r),
+            _ => None,
+        })
+        .collect();
+    // Kill all reaching defs of these registers from other blocks
+    reaching
+        .iter()
+        .filter(|def| def.block != block_id && written.contains(&def.register))
+        .copied()
+        .collect()
 }
 
 #[cfg(test)]

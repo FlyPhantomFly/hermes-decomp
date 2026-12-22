@@ -122,23 +122,23 @@ fn split_live_ranges(cfg: &mut CFG) {
 
     // Pass 2, rewrite uses and definitions to their class's register number.
     for block_id in cfg.block_ids().collect::<Vec<_>>() {
-        let mut cur = block_entry_reaching(&rd, block_id);
+        // A read of register r resolves to the version of the class its current
+        // reaching defs belong to (they were all unioned in pass 1). Kept up to
+        // date per definition: a generated function has thousands of registers
+        // and far more statements.
+        let mut read_map: BTreeMap<u32, u32> = block_entry_reaching(&rd, block_id)
+            .iter()
+            .filter_map(|(r, defs)| {
+                let first = defs.first()?;
+                version_of(&mut uf, first).map(|v| (*r, v))
+            })
+            .collect();
         let stmts = match cfg.get_mut(block_id) {
             Some(b) => std::mem::take(&mut b.statements),
             None => continue,
         };
         let mut new_stmts = Vec::with_capacity(stmts.len());
         for (i, mut stmt) in stmts.into_iter().enumerate() {
-            // A read of register r resolves to the version of the class its
-            // current reaching defs belong to (they were all unioned in pass 1).
-            let read_map: BTreeMap<u32, u32> = cur
-                .iter()
-                .filter_map(|(r, defs)| {
-                    let first = defs.first()?;
-                    version_of(&mut uf, first).map(|v| (*r, v))
-                })
-                .collect();
-
             let def_orig = match &stmt {
                 Statement::Assign {
                     target: AssignTarget::Binding(Binding::Register(r)),
@@ -163,19 +163,14 @@ fn split_live_ranges(cfg: &mut CFG) {
                     {
                         *t = v;
                     }
+                    read_map.insert(r, v);
+                } else {
+                    read_map.remove(&r);
                 }
-                cur.insert(r, vec![site]);
             }
             new_stmts.push(stmt);
         }
 
-        let read_map: BTreeMap<u32, u32> = cur
-            .iter()
-            .filter_map(|(r, defs)| {
-                let first = defs.first()?;
-                version_of(&mut uf, first).map(|v| (*r, v))
-            })
-            .collect();
         if let Some(block) = cfg.get_mut(block_id) {
             block.statements = new_stmts;
             rewrite_reads_in_terminator(&mut block.terminator, &read_map);
