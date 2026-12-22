@@ -206,3 +206,41 @@ pub fn builtins_for_version(version: u32) -> Vec<String> {
     json.and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod released_tables {
+    use super::*;
+
+    fn opcode(format: &BytecodeFormat, name: &str) -> Option<u8> {
+        let found = format.definitions.iter().find(|def| def.name == name)?;
+        Some(found.opcode)
+    }
+
+    // hermes-compiler 260318099.0.x, tag hermes-v260318099.0.9. Number-only
+    // greater-than jumps do not exist there. Listing them moved every later
+    // opcode, so `===` read as `>=`.
+    #[test]
+    fn v99_ends_like_the_released_compiler() {
+        let format = BytecodeFormat::for_version(99).unwrap();
+        assert_eq!(format.definitions.len(), 220);
+        assert_eq!(opcode(&format, "JGreaterN"), None);
+        assert_eq!(opcode(&format, "JNotGreaterEqualLong"), Some(207));
+        assert_eq!(opcode(&format, "JEqual"), Some(208));
+        assert_eq!(opcode(&format, "JStrictEqual"), Some(212));
+        assert_eq!(opcode(&format, "JStrictNotEqual"), Some(214));
+        assert_eq!(opcode(&format, "JmpBuiltinIsNotLong"), Some(219));
+    }
+
+    // Builtins.def lists the two normal methods, Symbol and eval, first.
+    #[test]
+    fn builtins_are_numbered_like_builtins_def() {
+        for (version, count, spawn) in [(98, 59, 57), (99, 61, 58)] {
+            let names = builtins_for_version(version);
+            assert_eq!(names.len(), count);
+            assert_eq!(names[0], "Symbol");
+            assert_eq!(names[2], "Array.isArray");
+            assert_eq!(names[39], "HermesBuiltin.silentSetPrototypeOf");
+            assert_eq!(names[spawn], "HermesBuiltin.spawnAsync");
+        }
+    }
+}

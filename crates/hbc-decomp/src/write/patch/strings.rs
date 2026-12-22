@@ -469,7 +469,9 @@ pub fn patch_string_by_id(
     }
     let (abs_off, old_len) = locate_string_bytes(file, id)?;
     let new_bytes = new_value.as_bytes();
-    if new_bytes.len() != old_len {
+    // A one byte entry holds ASCII only. Other text becomes UTF-16, also when
+    // its UTF-8 form happens to have the old length.
+    if new_bytes.len() != old_len || !new_value.is_ascii() {
         return patch_string_resize(file, id, new_value);
     }
     // Overlap guard: any other UTF-8 entry whose [start,end) intersects ours.
@@ -667,6 +669,25 @@ mod tests {
     }
 
     // A patch that stays pure ASCII keeps the one-byte encoding.
+    // "café" is five bytes of UTF-8: an entry of five ASCII letters must not
+    // take them as they are.
+    #[test]
+    fn patch_non_ascii_of_the_same_utf8_length_becomes_utf16() {
+        let (mut file, format) = load("../hbc-decomp-cli/tests/fixtures/jsx_cycle_v96.hbc");
+        let id = file
+            .strings
+            .iter()
+            .position(|s| !s.is_utf16 && s.value.is_ascii() && s.value.len() >= 5)
+            .expect("an ascii string") as u32;
+        let mut text = "x".repeat(file.strings[id as usize].value.len() - 2);
+        text.push('é');
+        let out = patch_string_by_id(&mut file, &format, id, &text, &PatchOptions::default())
+            .expect("patch");
+        let again = BytecodeFile::parse_auto(&out).expect("reparse");
+        assert_eq!(again.strings[id as usize].value, text);
+        assert!(again.strings[id as usize].is_utf16);
+    }
+
     #[test]
     fn patch_ascii_stays_one_byte() {
         if !crate::write::corpus_fixture_present(FIXTURE) {
