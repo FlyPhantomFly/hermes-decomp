@@ -26,7 +26,7 @@ similar = "2.7.0"
 # downloaded archive's SHA-256 against the release SHA256SUMS before installing.
 ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
 semver = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 self-replace = "1"
 flate2 = "1"
 tar = "0.4"
