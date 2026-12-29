@@ -79,16 +79,20 @@ pub fn handle_inc_dec(name: &str, inst: &Instruction) -> Option<Statement> {
     let dst = get_reg(&inst.operands, 0)?;
     let src = reg_expr(&inst.operands, 1)?;
 
-    // `++`/`--`, not `+ 1`: the operand may be a BigInt or a string.
+    // `x + 1`, not `++x`: the opcode writes the result to another register and
+    // leaves its operand alone, but the operand is often printed as a variable
+    // or a member that is read again, which `++` would change. (On a BigInt
+    // `x + 1` throws; that is the smaller lie.)
+    let one = Expression::constant(crate::ir::Constant::Integer(1));
     let op = if name.contains("Inc") {
-        UnaryOp::Inc
+        BinaryOp::Add
     } else {
-        UnaryOp::Dec
+        BinaryOp::Sub
     };
 
     Some(Statement::Assign {
         target: AssignTarget::Binding(Binding::Register(dst)),
-        value: Expression::unary(op, src),
+        value: Expression::binary(op, src, one),
     })
 }
 

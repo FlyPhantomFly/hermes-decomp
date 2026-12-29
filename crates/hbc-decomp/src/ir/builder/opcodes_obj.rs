@@ -423,6 +423,9 @@ fn literal_to_property_key(lit: &crate::file::LiteralValue) -> PropertyKey {
         crate::file::LiteralValue::String(s) => PropertyKey::Ident(s.clone()),
         crate::file::LiteralValue::Integer(i) => PropertyKey::Index(*i as i64),
         crate::file::LiteralValue::Number(n) => PropertyKey::Index(*n as i64),
+        // HBC 99 marks a private name in a key buffer with the tag that means
+        // null in a value buffer. The name itself is not in the buffer.
+        crate::file::LiteralValue::Null => PropertyKey::String("#private".to_string()),
         _ => PropertyKey::String(format!("{lit:?}")),
     }
 }

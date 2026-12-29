@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use crate::file::structure::{BytecodeFile, LiteralValue};
 use crate::io::ByteReader;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DataBufferTag {
     Null,
     True,
@@ -72,10 +72,10 @@ fn read_buffer_tag(reader: &mut ByteReader<'_>, version: u32) -> Result<(DataBuf
         0x30 => DataBufferTag::Number,
         0x40 => DataBufferTag::LongString,
         0x50 => DataBufferTag::ShortString,
-        // tooling-eval local patch: Hermes replaced ByteStringTag with UndefinedTag
-        // (6 << 4) in static_h 00c0f0b350 (Mar 2025, still "v98"); every v99 file
-        // uses Undefined. Late-v98 files are ambiguous and keep the old reading.
-        0x60 if version >= 99 => DataBufferTag::Undefined,
+        // Hermes replaced ByteStringTag with UndefinedTag, which has no payload,
+        // in March 2025. Every released HBC 98 compiler is newer than that
+        // (SerializedLiteralGenerator.h of hermes-v250829098.0.16).
+        0x60 if version >= 98 => DataBufferTag::Undefined,
         0x60 => DataBufferTag::ByteString,
         0x70 => DataBufferTag::Integer,
         _ => DataBufferTag::Undefined,
@@ -121,4 +121,25 @@ fn read_buffer_value(
         }
         DataBufferTag::Undefined => LiteralValue::Undefined,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_0x60_is_a_byte_string_before_v98() {
+        let bytes = [0x62u8];
+        let tag = read_buffer_tag(&mut ByteReader::new(&bytes), 97).expect("tag");
+        assert_eq!(tag, (DataBufferTag::ByteString, 2));
+    }
+
+    #[test]
+    fn tag_0x60_is_undefined_from_v98() {
+        let bytes = [0x62u8];
+        for version in [98, 99] {
+            let tag = read_buffer_tag(&mut ByteReader::new(&bytes), version).expect("tag");
+            assert_eq!(tag, (DataBufferTag::Undefined, 2));
+        }
+    }
 }

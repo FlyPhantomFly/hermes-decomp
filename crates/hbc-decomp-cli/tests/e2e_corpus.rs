@@ -119,16 +119,22 @@ fn parses_under_node(js: &Path) -> Result<(), String> {
     if looks_like_jsx(js) {
         return Ok(());
     }
-    let output = Command::new("node")
-        .arg("--check")
-        .arg(js)
-        .output()
-        .map_err(|e| format!("node: {e}"))?;
-    if output.status.success() {
-        return Ok(());
+    // Each module has names of its own, so each is checked by itself.
+    let text = std::fs::read_to_string(js).map_err(|e| format!("read: {e}"))?;
+    let part = js.with_extension("part.mjs");
+    for module in text.split("// === Module ") {
+        std::fs::write(&part, format!("// {module}")).map_err(|e| format!("write: {e}"))?;
+        let output = Command::new("node")
+            .arg("--check")
+            .arg(&part)
+            .output()
+            .map_err(|e| format!("node: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(err.lines().take(3).collect::<Vec<_>>().join(" | "));
+        }
     }
-    let err = String::from_utf8_lossy(&output.stderr);
-    Err(err.lines().take(3).collect::<Vec<_>>().join(" | "))
+    Ok(())
 }
 
 #[test]

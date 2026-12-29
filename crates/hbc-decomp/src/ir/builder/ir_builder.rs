@@ -136,12 +136,14 @@ impl<'a> IRBuilder<'a> {
             if is_iterator_cleanup_handler(instructions, self.format, handler.target) {
                 continue;
             }
-            // tooling-eval local patch: some HBC v99 functions yield start > end,
-            // which panics BTreeMap::range. Skip and log instead of aborting.
+            // Hermes never emits an inverted range, but a misread handler table
+            // can, and BTreeMap::range panics on one. Drop the handler instead
+            // of the whole decompile.
             if handler.start > handler.end {
-                eprintln!(
-                    "tooling-eval: skipping exception handler start={} end={} target={}",
-                    handler.start, handler.end, handler.target
+                log::warn!(
+                    "skipping exception handler with start {} after end {}",
+                    handler.start,
+                    handler.end
                 );
                 continue;
             }

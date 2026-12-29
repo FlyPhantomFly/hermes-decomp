@@ -319,34 +319,4 @@ impl Codegen {
 
         false
     }
-
-    // Check if an expression is a chain of member accesses starting from a global built-in.
-    // e.g., globalThis.Object, globalThis.Boolean.prototype, globalThis.ReferenceError.prototype
-    pub(super) fn is_global_builtin_chain(expr: &crate::ir::Expression) -> bool {
-        use crate::ir::{Expression, PropertyKey, Value};
-        match expr {
-            // Base case: globalThis.BuiltIn
-            Expression::Member {
-                object,
-                property: PropertyKey::Ident(name),
-                ..
-            } => {
-                let is_global = match object.as_ref() {
-                    Expression::Value(Value::Global) => true,
-                    Expression::Value(Value::Binding(crate::ir::Binding::Variable(v)))
-                        if v == "globalThis" =>
-                    {
-                        true
-                    }
-                    _ => false,
-                };
-                if is_global && crate::ir::expr::display::is_builtin_global(name) {
-                    return true;
-                }
-                // Recursive case: (some chain).property
-                Self::is_global_builtin_chain(object)
-            }
-            _ => false,
-        }
-    }
 }
