@@ -4,6 +4,21 @@
 
 Rust decompiler for **Hermes bytecode** (`.hbc`), the JS engine behind React Native. Supports **HBC 40 to 99**.
 
+## About this fork
+
+This is a maintained fork of [SymbioticSec/hermes-decomp](https://github.com/SymbioticSec/hermes-decomp)
+for [ELFTrace](https://github.com/FlyPhantomFly/elftrace), on the `maintained` branch.
+On top of the original it has:
+
+- The opcode and builtin tables of the released HBC 98 and 99 compilers, HBC 99
+  headers for reading and writing, and `undefined` in object and array literals.
+- The decompiler work of [SokolskyNikita/hermes-decomp](https://github.com/SokolskyNikita/hermes-decomp)
+  by Nikita Sokolsky: `for-of` loops, `try`/`catch`/`finally`, loops around a
+  `switch`, and faster analysis of large functions.
+- Control flow that keeps every path: code shared by several paths is repeated
+  (or marked with a comment when it is long) instead of left out, and a value
+  read before a store is no longer printed as a read after it.
+
 ## Install
 
 **Pre-built binaries** (Linux / macOS / Windows) from [Releases](https://github.com/SymbioticSec/hermes-decomp/releases) or [Actions](https://github.com/SymbioticSec/hermes-decomp/actions/workflows/build.yml):

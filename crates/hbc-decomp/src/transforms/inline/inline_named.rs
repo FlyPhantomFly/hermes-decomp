@@ -168,13 +168,15 @@ pub fn inline_named_variables_keeping(
         .map(|(name, _)| name.clone())
         .collect();
 
-    inline_named_with_candidates(
+    // Cleaned up once, as a whole: a nested block taken by itself looks like the
+    // end of the function, and a `return;` closing it was dropped as redundant.
+    cleanup_noise(inline_named_with_candidates(
         stmts,
         &inline_candidates,
         &multi_use_candidates,
         &dead_candidates,
         &BTreeMap::new(),
-    )
+    ))
 }
 
 // Process statements using PRE-COMPUTED (whole-function) candidate sets, and
@@ -347,9 +349,6 @@ fn inline_named_with_candidates(
             &visible,
         );
     }
-
-    // Phase 4: Clean up noise
-    result = cleanup_noise(result);
 
     result
 }

@@ -306,3 +306,37 @@ fn does_not_fold_non_placeholder_numeric_key() {
     fold_slot_index_fills(&mut stmts);
     assert_eq!(stmts.len(), 2, "non-placeholder must stay: {stmts:?}");
 }
+
+#[test]
+fn a_literal_waits_for_a_part_that_is_assigned_later() {
+    // r0 = { a: r1 }; f(); r1 = [1]  ->  f(); r1 = [1]; r0 = { a: r1 }
+    let call = Statement::Expr(Expression::Call {
+        callee: Box::new(Expression::Value(Value::Binding(Binding::Variable(
+            "f".into(),
+        )))),
+        arguments: vec![],
+    });
+    let mut stmts = vec![
+        Statement::assign_reg(
+            0,
+            Expression::Object {
+                properties: vec![ObjectProperty {
+                    key: PropertyKey::Ident("a".into()),
+                    value: Expression::register(1),
+                }],
+            },
+        ),
+        call.clone(),
+        Statement::assign_reg(
+            1,
+            Expression::Array {
+                elements: vec![Some(Expression::constant(Constant::Integer(1)))],
+            },
+        ),
+        Statement::Return(Some(Expression::register(0))),
+    ];
+    let literal = stmts[0].clone();
+    move_literals_after_their_parts(&mut stmts);
+    assert_eq!(stmts[0], call);
+    assert_eq!(stmts[2], literal);
+}

@@ -91,6 +91,89 @@ pub fn transform_object_literals(statements: &mut Vec<Statement>) {
     // single-use, single-def pure object/array literals into their use site so
     // `{a:{b:{c:42}}}` is reconstructed (order-independent, these values are pure).
     inline_single_use_literals(statements);
+    move_literals_after_their_parts(statements);
+}
+
+// A literal that is left with a part assigned further down (`o = { a: r2 }; ..;
+// r2 = [1]`) would read that part before it has its value. Nothing reads the
+// literal before the statement that filled the part in, so the literal can wait
+// until its parts exist. When something in between does read it, it stays.
+pub fn move_literals_after_their_parts(statements: &mut Vec<Statement>) {
+    let mut defined_at: std::collections::HashMap<Binding, usize> =
+        std::collections::HashMap::new();
+    let mut literals = Vec::new();
+    for (i, stmt) in statements.iter().enumerate() {
+        let (binding, value) = match stmt {
+            Statement::Assign {
+                target: AssignTarget::Binding(b),
+                value,
+            } => (b.clone(), value),
+            Statement::Let { name, value, .. } => (Binding::Variable(name.clone()), value),
+            _ => continue,
+        };
+        if matches!(value, Expression::Object { .. } | Expression::Array { .. }) {
+            literals.push((i, binding.clone()));
+        }
+        defined_at.entry(binding).or_insert(i);
+    }
+    // Last first, so that moving one does not shift the places of the others.
+    for (i, binding) in literals.into_iter().rev() {
+        let (Statement::Assign { value, .. } | Statement::Let { value, .. }) = &statements[i]
+        else {
+            continue;
+        };
+        let mut last_part = i;
+        for part in bindings_read(value) {
+            if let Some(&at) = defined_at.get(&part) {
+                last_part = last_part.max(at);
+            }
+        }
+        if last_part == i
+            || statements[i + 1..=last_part]
+                .iter()
+                .any(|s| mentions(s, &binding))
+        {
+            continue;
+        }
+        let literal = statements.remove(i);
+        statements.insert(last_part, literal);
+        for at in defined_at.values_mut() {
+            if *at == i {
+                *at = last_part;
+            } else if *at > i && *at <= last_part {
+                *at -= 1;
+            }
+        }
+    }
+}
+
+struct BindingReads(Vec<Binding>);
+
+impl<'a> crate::ir::Visitor<'a> for BindingReads {
+    fn visit_expression(&mut self, expr: &'a Expression) {
+        if let Expression::Value(Value::Binding(b)) = expr {
+            self.0.push(b.clone());
+        }
+        self.walk_expression(expr);
+    }
+    fn visit_assign_target(&mut self, target: &'a AssignTarget) {
+        if let AssignTarget::Binding(b) = target {
+            self.0.push(b.clone());
+        }
+        self.walk_assign_target(target);
+    }
+}
+
+pub(super) fn bindings_read(value: &Expression) -> Vec<Binding> {
+    let mut reads = BindingReads(Vec::new());
+    crate::ir::Visitor::visit_expression(&mut reads, value);
+    reads.0
+}
+
+pub(super) fn mentions(stmt: &Statement, binding: &Binding) -> bool {
+    let mut reads = BindingReads(Vec::new());
+    crate::ir::Visitor::visit_statement(&mut reads, stmt);
+    reads.0.contains(binding)
 }
 
 fn is_new_object(stmt: &Statement) -> Option<(u32, usize)> {

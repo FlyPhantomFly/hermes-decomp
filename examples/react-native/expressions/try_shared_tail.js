@@ -1,0 +1,1 @@
+function t(m){const log=[];try{log.push("t");if(m===1)throw new Error("x");if(m===2)return log.concat("r").join();}catch(e){log.push("c:"+e.message);}finally{log.push("f");}log.push("end");return log.join();} console.log(t(0),t(1),t(2));

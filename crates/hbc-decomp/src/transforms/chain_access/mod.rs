@@ -86,14 +86,17 @@ fn use_follows_without_interference(
                 | Statement::Expr(_)
                 | Statement::Return(_)
                 | Statement::Throw(_) => true,
-                Statement::If { condition, .. } | Statement::While { condition, .. } => {
-                    expr_uses_register(condition, reg)
-                }
+                // Not a loop's condition: it is evaluated again every time.
+                Statement::If { condition, .. } => expr_uses_register(condition, reg),
                 Statement::Switch { discriminant, .. } => expr_uses_register(discriminant, reg),
                 _ => false,
             };
         }
-        if stmt_has_side_effects(stmt) {
+        let stores = matches!(
+            stmt,
+            Statement::Assign { target, .. } if !matches!(target, AssignTarget::Binding(_))
+        );
+        if stores || stmt_has_side_effects(stmt) {
             return false;
         }
         if let Statement::Assign {
@@ -171,6 +174,31 @@ mod tests {
         } else {
             panic!("Expected return with member chain, got: {:?}", result[0]);
         }
+    }
+
+    #[test]
+    fn a_read_stays_before_a_store() {
+        // r0 = o.n; o.n = "new"; return r0;
+        let o = || Expression::Value(Value::Binding(Binding::Variable("o".to_string())));
+        let stmts = vec![
+            Statement::assign_reg(
+                0,
+                Expression::Member {
+                    object: Box::new(o()),
+                    property: PropertyKey::Ident("n".to_string()),
+                    optional: false,
+                },
+            ),
+            Statement::Assign {
+                target: AssignTarget::Member {
+                    object: o(),
+                    property: "n".to_string(),
+                },
+                value: Expression::constant(crate::ir::Constant::String("new".into())),
+            },
+            Statement::Return(Some(Expression::register(0))),
+        ];
+        assert_eq!(optimize_chain_access(stmts).len(), 3);
     }
 
     #[test]

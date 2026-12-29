@@ -5,6 +5,11 @@ use crate::analysis::loops::{detect_loops, LoopInfo};
 use crate::ir::{BlockId, Expression, Statement, Terminator, CFG};
 use std::collections::{BTreeMap, HashSet};
 
+// Limits on repeating shared code (see `recover_visited`), in statements: for
+// one function, and for one copy.
+const MAX_COPIED_STATEMENTS: usize = 400;
+const MAX_COPY: usize = 60;
+
 // Recovers high-level structures from CFG.
 //
 // This is the "Structurization" phase.
@@ -75,6 +80,9 @@ pub fn analyze(cfg: &CFG) -> (Structure, Vec<LoopInfo>) {
         try_starts: &try_starts,
         plain_header: None,
         switch_loop_depth: None,
+        fences: Vec::new(),
+        path: Vec::new(),
+        copy_budget: MAX_COPIED_STATEMENTS,
     };
 
     let root = recover_structure(&mut ctx, cfg.entry, &loop_stack);
@@ -87,18 +95,7 @@ pub(super) fn recover_structure(
     loop_stack: &[&LoopInfo],
 ) -> Structure {
     if ctx.visited.contains(&block_id) {
-        // If we're jumping to a loop header we're in, it's a continue
-        for (i, loop_info) in loop_stack.iter().enumerate().rev() {
-            if block_id == loop_info.header {
-                let label = ctx.loop_label(i, loop_stack.len(), false);
-                return Structure::Continue(label);
-            }
-            if loop_info.exit == Some(block_id) {
-                let label = ctx.loop_label(i, loop_stack.len(), true);
-                return Structure::Break(label);
-            }
-        }
-        return Structure::Block(block_id, vec![]);
+        return recover_visited(ctx, block_id, loop_stack);
     }
 
     if let Some(handlers) = ctx.try_starts.get(&block_id) {
@@ -162,6 +159,7 @@ pub(super) fn recover_try(
             });
         if let Some(exit) = exit {
             ctx.visited.insert(exit);
+            ctx.fences.push((exit, loop_stack.len()));
         }
 
         // Mark catch block as visited to prevent it from being included in try body traversal
@@ -176,6 +174,9 @@ pub(super) fn recover_try(
             ctx.visited.remove(&catch_block_id);
         }
         let (catch_param, catch_body) = recover_catch_body(ctx, catch_block_id, loop_stack);
+        if exit.is_some() {
+            ctx.fences.pop();
+        }
 
         let try_catch = Structure::TryCatch {
             try_body: Box::new(try_body),
@@ -193,25 +194,185 @@ pub(super) fn recover_try(
     }
 }
 
+// A block that was reached before. It is a `continue` or `break` of a loop we
+// are in, or the block an enclosing statement goes on with, where the path
+// simply ends. Anything else was emitted on another path already: this path
+// runs it too, so it gets a copy. Leaving it out made the code look as if the
+// path did nothing (a catch that lost everything after the try).
+fn recover_visited(
+    ctx: &mut RecoveryCtx<'_>,
+    block_id: BlockId,
+    loop_stack: &[&LoopInfo],
+) -> Structure {
+    for (i, loop_info) in loop_stack.iter().enumerate().rev() {
+        if block_id == loop_info.header {
+            let label = ctx.loop_label(i, loop_stack.len(), false);
+            return Structure::Continue(label);
+        }
+        if loop_info.exit == Some(block_id) {
+            let label = ctx.loop_label(i, loop_stack.len(), true);
+            return Structure::Break(label);
+        }
+    }
+    let depth = loop_stack.len();
+    if is_fence(ctx, block_id, depth) || ctx.path.contains(&block_id) {
+        return Structure::Block(block_id, vec![]);
+    }
+
+    let mut region: HashSet<BlockId> = HashSet::new();
+    let mut cost = 0;
+    let mut stack = vec![block_id];
+    while let Some(b) = stack.pop() {
+        if is_fence(ctx, b, depth)
+            || ctx.path.contains(&b)
+            || loop_stack
+                .iter()
+                .any(|l| l.header == b || l.exit == Some(b))
+            || !region.insert(b)
+        {
+            continue;
+        }
+        if let Some(block) = ctx.cfg.get(b) {
+            cost += block.statements.len() + 1;
+            stack.extend(block.successors());
+        }
+        if cost > MAX_COPY || cost > ctx.copy_budget {
+            return Structure::Block(
+                block_id,
+                vec![Statement::Comment(
+                    "goes on with code that is shown on another path".to_string(),
+                )],
+            );
+        }
+    }
+    ctx.copy_budget -= cost;
+    let seen: Vec<BlockId> = region
+        .iter()
+        .copied()
+        .filter(|b| ctx.visited.remove(b))
+        .collect();
+    // A fence of an outer loop level is no place to fall through to from here.
+    let copy = recover_structure(ctx, block_id, loop_stack);
+    ctx.visited.extend(seen);
+    copy
+}
+
+fn is_fence(ctx: &RecoveryCtx<'_>, block: BlockId, depth: usize) -> bool {
+    ctx.fences.contains(&(block, depth))
+}
+
+// Whether some path from `starts` falls through to an enclosing statement's
+// fence without passing `merge`. Emitting `merge` after the branch would then
+// run it on that path as well.
+fn bypasses(
+    ctx: &RecoveryCtx<'_>,
+    header: BlockId,
+    starts: &[BlockId],
+    merge: BlockId,
+    loop_stack: &[&LoopInfo],
+) -> bool {
+    let depth = loop_stack.len();
+    let mut seen: HashSet<BlockId> = HashSet::new();
+    let mut stack = starts.to_vec();
+    while let Some(b) = stack.pop() {
+        if b == merge
+            || b == header
+            || loop_stack
+                .iter()
+                .any(|l| l.header == b || l.exit == Some(b))
+            || !seen.insert(b)
+        {
+            continue;
+        }
+        if is_fence(ctx, b, depth) {
+            return true;
+        }
+        if let Some(block) = ctx.cfg.get(b) {
+            stack.extend(block.successors());
+        }
+    }
+    false
+}
+
+// The merge point of a branch: one that every path falling through the branch
+// passes and that leaves the least code to repeat. With `m` as the merge, code
+// both arms reach without `m` is written in each arm, and code that follows `m`
+// but is also reached around it is written twice. The nearest wins a tie.
+pub(super) fn find_common_merge(
+    ctx: &RecoveryCtx<'_>,
+    header: BlockId,
+    a: BlockId,
+    b: BlockId,
+    loop_stack: &[&LoopInfo],
+) -> Option<BlockId> {
+    let candidates = merge_candidates(ctx.cfg, header, a, b, loop_stack);
+    let mut best: Option<(usize, BlockId)> = None;
+    for m in candidates {
+        if bypasses(ctx, header, &[a, b], m, loop_stack) {
+            continue;
+        }
+        let reach = |from: BlockId, avoid: Option<BlockId>| {
+            reachable(ctx.cfg, from, |n| {
+                n == header
+                    || Some(n) == avoid
+                    || loop_stack
+                        .iter()
+                        .any(|l| l.header == n || l.exit == Some(n))
+            })
+        };
+        let from_a = reach(a, Some(m));
+        let from_b = reach(b, Some(m));
+        let after = reach(m, None);
+        let cost = from_a
+            .union(&from_b)
+            .filter(|n| after.contains(n) || (from_a.contains(n) && from_b.contains(n)))
+            .filter_map(|&n| ctx.cfg.get(n))
+            .map(|block| block.statements.len() + 1)
+            .sum();
+        if cost == 0 {
+            return Some(m);
+        }
+        if best.is_none_or(|(least, _)| cost < least) {
+            best = Some((cost, m));
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+// Every block reachable from `from` without entering one for which `stop` holds.
+fn reachable(cfg: &CFG, from: BlockId, stop: impl Fn(BlockId) -> bool) -> HashSet<BlockId> {
+    let mut seen: HashSet<BlockId> = HashSet::new();
+    let mut stack = vec![from];
+    while let Some(n) = stack.pop() {
+        if stop(n) || !seen.insert(n) {
+            continue;
+        }
+        if let Some(block) = cfg.get(n) {
+            stack.extend(block.successors());
+        }
+    }
+    seen
+}
+
 pub(super) fn recover_structure_inner(
     ctx: &mut RecoveryCtx<'_>,
     block_id: BlockId,
     loop_stack: &[&LoopInfo],
 ) -> Structure {
     if ctx.visited.contains(&block_id) {
-        for (i, loop_info) in loop_stack.iter().enumerate().rev() {
-            if block_id == loop_info.header {
-                let label = ctx.loop_label(i, loop_stack.len(), false);
-                return Structure::Continue(label);
-            }
-            if loop_info.exit == Some(block_id) {
-                let label = ctx.loop_label(i, loop_stack.len(), true);
-                return Structure::Break(label);
-            }
-        }
-        return Structure::Block(block_id, vec![]);
+        return recover_visited(ctx, block_id, loop_stack);
     }
+    ctx.path.push(block_id);
+    let structure = recover_block(ctx, block_id, loop_stack);
+    ctx.path.pop();
+    structure
+}
 
+fn recover_block(
+    ctx: &mut RecoveryCtx<'_>,
+    block_id: BlockId,
+    loop_stack: &[&LoopInfo],
+) -> Structure {
     // Check if this is a loop header
     if ctx.plain_header == Some(block_id) {
         ctx.plain_header = None;
@@ -323,12 +484,16 @@ pub(super) fn recover_structure_inner(
             // if. Otherwise the merge (the common tail, e.g. a shared `return`)
             // is wrongly absorbed into the `then` branch and the `else` becomes
             // empty.
-            if let Some(merge) = find_merge_point(ctx.cfg, block_id, true_target, false_target) {
+            if let Some(merge) =
+                find_common_merge(ctx, block_id, true_target, false_target, loop_stack)
+            {
                 if merge != true_target || merge != false_target {
                     let merge_was_visited = ctx.visited.contains(&merge);
                     ctx.visited.insert(merge);
+                    ctx.fences.push((merge, loop_stack.len()));
                     let then_ = recover_structure(ctx, true_target, loop_stack);
                     let else_ = recover_structure(ctx, false_target, loop_stack);
+                    ctx.fences.pop();
                     if !merge_was_visited {
                         ctx.visited.remove(&merge);
                     }
@@ -383,9 +548,12 @@ pub(super) fn recover_structure_inner(
             let mut targets: Vec<BlockId> = cases.iter().map(|(_, t)| *t).collect();
             targets.push(default);
             let merge = find_switch_merge(ctx.cfg, block_id, &targets, loop_stack.last().copied())
-                .filter(|m| !ctx.visited.contains(m));
+                .filter(|&m| {
+                    !ctx.visited.contains(&m) && !bypasses(ctx, block_id, &targets, m, loop_stack)
+                });
             if let Some(m) = merge {
                 ctx.visited.insert(m);
+                ctx.fences.push((m, loop_stack.len()));
             }
             // A `break` to the innermost loop's exit from a case would only
             // leave the switch: such breaks carry the loop's label.
@@ -410,6 +578,9 @@ pub(super) fn recover_structure_inner(
                 recover_structure(ctx, default, loop_stack)
             };
             ctx.switch_loop_depth = saved_depth;
+            if merge.is_some() {
+                ctx.fences.pop();
+            }
 
             parts.push(Structure::Switch {
                 discriminant: value,
@@ -579,18 +750,30 @@ fn try_region_exit(
     }
 }
 
-pub(super) fn find_merge_point(
+//
+// The blocks both arms reach, nearest first. The first is usually the join.
+// Neither walk leaves the current pass of the loops around the branch: a path
+// that reaches a loop's header or exit ends in `continue` or `break`.
+fn merge_candidates(
     cfg: &CFG,
     header: BlockId,
     a: BlockId,
     b: BlockId,
-) -> Option<BlockId> {
+    loop_stack: &[&LoopInfo],
+) -> Vec<BlockId> {
+    let ends = |n: BlockId| {
+        n == header
+            || loop_stack
+                .iter()
+                .any(|l| l.header == n || l.exit == Some(n))
+    };
+    const MAX_CANDIDATES: usize = 16;
     use std::collections::VecDeque;
     // All blocks reachable from `a` without passing back through `header`.
     let mut reach_a: HashSet<BlockId> = HashSet::new();
     let mut stack = vec![a];
     while let Some(n) = stack.pop() {
-        if n == header || !reach_a.insert(n) {
+        if ends(n) || !reach_a.insert(n) {
             continue;
         }
         if let Some(blk) = cfg.get(n) {
@@ -599,17 +782,21 @@ pub(super) fn find_merge_point(
             }
         }
     }
-    // Breadth-first from `b` for the NEAREST block also reachable from `a`,
+    // Breadth-first from `b` for the blocks also reachable from `a`,
     // likewise never crossing back through `header`.
     let mut seen: HashSet<BlockId> = HashSet::new();
     let mut queue: VecDeque<BlockId> = VecDeque::new();
+    let mut found: Vec<BlockId> = Vec::new();
     queue.push_back(b);
     while let Some(n) = queue.pop_front() {
-        if n == header || !seen.insert(n) {
+        if ends(n) || !seen.insert(n) {
             continue;
         }
         if reach_a.contains(&n) {
-            return Some(n);
+            found.push(n);
+            if found.len() == MAX_CANDIDATES {
+                break;
+            }
         }
         if let Some(blk) = cfg.get(n) {
             for s in blk.successors() {
@@ -617,5 +804,5 @@ pub(super) fn find_merge_point(
             }
         }
     }
-    None
+    found
 }

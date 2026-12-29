@@ -41,16 +41,28 @@ pub fn detect_loops(cfg: &CFG) -> Vec<LoopInfo> {
         headers.entry(edge.1).or_default().push(edge);
     }
 
-    for (header, edges) in headers {
-        let mut body = BTreeSet::new();
-        body.insert(header);
+    let bodies: BTreeMap<BlockId, BTreeSet<BlockId>> = headers
+        .iter()
+        .map(|(&header, edges)| {
+            let mut body = BTreeSet::from([header]);
+            for (from, _) in edges {
+                collect_loop_body(cfg, &dominators, *from, header, &mut body);
+            }
+            (header, body)
+        })
+        .collect();
 
-        for (from, _) in &edges {
-            collect_loop_body(cfg, &dominators, *from, header, &mut body);
-        }
+    for (header, edges) in headers {
+        let body = bodies[&header].clone();
+        // The innermost loop around this one.
+        let parent = bodies
+            .iter()
+            .filter(|(&h, b)| h != header && b.contains(&header) && b.len() > body.len())
+            .map(|(_, b)| b)
+            .min_by_key(|b| b.len());
 
         // Find loop exit (successor of header not in body, or branch target out of body)
-        let exit = find_loop_exit(cfg, header, &body);
+        let exit = find_loop_exit(cfg, header, &body, parent);
 
         // Determine if this is a do-while (condition at end)
         let is_do_while = edges.iter().any(|(from, to)| {
@@ -101,8 +113,13 @@ fn collect_loop_body(
     }
 }
 
-fn find_loop_exit(cfg: &CFG, header: BlockId, body: &BTreeSet<BlockId>) -> Option<BlockId> {
-    if let Some(exit) = common_loop_exit(cfg, body) {
+fn find_loop_exit(
+    cfg: &CFG,
+    header: BlockId,
+    body: &BTreeSet<BlockId>,
+    parent: Option<&BTreeSet<BlockId>>,
+) -> Option<BlockId> {
+    if let Some(exit) = common_loop_exit(cfg, body, parent) {
         return Some(exit);
     }
     // The first exit in block order, the header's own first. A block that
@@ -130,7 +147,15 @@ fn find_loop_exit(cfg: &CFG, header: BlockId, body: &BTreeSet<BlockId>) -> Optio
 // so the break goes to that copy and the copy falls into the block after the
 // loop. Picking the copy as the exit (the first exit in block order) left the
 // loop's own condition with nowhere to break to, and it was dropped.
-fn common_loop_exit(cfg: &CFG, body: &BTreeSet<BlockId>) -> Option<BlockId> {
+//
+// A loop inside another one goes on inside it. A way out that also leaves the
+// outer loop is a `break` of that loop: every exit reaches it sooner or later,
+// and with it as the exit the rest of the outer body was lost.
+fn common_loop_exit(
+    cfg: &CFG,
+    body: &BTreeSet<BlockId>,
+    parent: Option<&BTreeSet<BlockId>>,
+) -> Option<BlockId> {
     let mut exits: Vec<BlockId> = Vec::new();
     for &b in body {
         if let Some(block) = cfg.get(b) {
@@ -138,6 +163,14 @@ fn common_loop_exit(cfg: &CFG, body: &BTreeSet<BlockId>) -> Option<BlockId> {
                 if !body.contains(&succ) && !exits.contains(&succ) {
                     exits.push(succ);
                 }
+            }
+        }
+    }
+    if let Some(parent) = parent {
+        if exits.iter().any(|e| parent.contains(e)) {
+            exits.retain(|e| parent.contains(e));
+            if exits.len() == 1 {
+                return Some(exits[0]);
             }
         }
     }

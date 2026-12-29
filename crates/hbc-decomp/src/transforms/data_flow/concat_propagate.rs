@@ -52,7 +52,28 @@ fn count_register_uses(stmts: &[Statement]) -> BTreeMap<u32, usize> {
     c.0
 }
 
+fn assigned_registers(stmt: &Statement) -> Vec<u32> {
+    struct C(Vec<u32>);
+    impl<'a> crate::ir::Visitor<'a> for C {
+        fn visit_assign_target(&mut self, target: &'a AssignTarget) {
+            if let AssignTarget::Binding(Binding::Register(r)) = target {
+                self.0.push(*r);
+            }
+            self.walk_assign_target(target);
+        }
+    }
+    let mut c = C(Vec::new());
+    crate::ir::Visitor::visit_statement(&mut c, stmt);
+    c.0
+}
+
 impl ConcatPropagator {
+    // `r` is assigned: neither its own string nor one built from it holds.
+    fn forget(&mut self, r: u32) {
+        self.tracked_strings
+            .retain(|&k, v| k != r && !crate::ir::expr_uses_register(v, r));
+    }
+
     fn new() -> Self {
         Self {
             tracked_strings: BTreeMap::new(),
@@ -148,6 +169,8 @@ impl MutVisitor for ConcatPropagator {
                 // First, try replacing variables inside the value using walk_expression
                 self.walk_expression(value);
 
+                self.forget(*r);
+
                 // Now analyze if this assignment creates or extends a tracked string
                 match &*value {
                     Expression::Value(Value::Constant(Constant::String(s))) => {
@@ -187,18 +210,35 @@ impl MutVisitor for ConcatPropagator {
                 self.visit_assign_target(target);
                 self.walk_expression(value);
             }
-            // Control-flow barriers: a string assigned inside a branch/loop must
-            // NOT be assumed to hold after the merge (it is conditional). Recurse
-            // to propagate within the branch, then drop all tracking so nothing
-            // leaks past the join (this fixed `x = x ?? "anon"` becoming "anon").
-            Statement::If { .. }
-            | Statement::While { .. }
+            // Control flow: a string assigned inside a branch or a loop must not
+            // be taken to hold after it (this fixed `x = x ?? "anon"` becoming
+            // "anon"), nor may one arm's assignments reach the next arm.
+            Statement::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                self.visit_expression(condition);
+                let before = self.tracked_strings.clone();
+                self.visit_statement_list(then_body);
+                self.tracked_strings = before;
+                self.visit_statement_list(else_body);
+                self.tracked_strings.clear();
+            }
+            // A loop body runs again after its own assignments, so a string it
+            // builds up (`s = ""; for (..) s += x`) does not have its first
+            // value there. The same goes for the cases of a switch, which can
+            // follow each other, and for a catch.
+            Statement::While { .. }
             | Statement::DoWhile { .. }
             | Statement::For { .. }
             | Statement::ForIn { .. }
             | Statement::ForOf { .. }
             | Statement::Switch { .. }
             | Statement::TryCatch { .. } => {
+                for r in assigned_registers(stmt) {
+                    self.forget(r);
+                }
                 self.walk_statement(stmt);
                 self.tracked_strings.clear();
             }
@@ -279,6 +319,33 @@ mod tests {
         } else {
             panic!("Expected template literal in return array");
         }
+    }
+
+    #[test]
+    fn a_string_built_in_a_loop_keeps_its_variable() {
+        // r1 = ""; while (c) { r1 = r1 + x; }
+        let var = |n: &str| Expression::Value(Value::Binding(Binding::Variable(n.to_string())));
+        let stmts = vec![
+            Statement::assign_reg(1, Expression::constant(Constant::String(String::new()))),
+            Statement::While {
+                condition: var("c"),
+                body: vec![Statement::assign_reg(
+                    1,
+                    Expression::binary(BinaryOp::Add, Expression::register(1), var("x")),
+                )],
+            },
+        ];
+        let out = propagate_concatenation(stmts);
+        let Statement::While { body, .. } = &out[1] else {
+            panic!("{}", out[1]);
+        };
+        assert!(matches!(
+            &body[0],
+            Statement::Assign {
+                value: Expression::Binary { left, .. },
+                ..
+            } if **left == Expression::register(1)
+        ));
     }
 
     #[test]

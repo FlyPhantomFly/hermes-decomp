@@ -1,0 +1,1 @@
+function s(x){let o="";switch(x){case 0:o+="z";break;case 1:o+="a";case 2:o+="b";break;case 3:o+="c";break;case 4:o+="d";break;case 5:o+="e";break;default:o+="?";}return o+",";} console.log([0,1,2,3,4,5,9].map(s).join(""));

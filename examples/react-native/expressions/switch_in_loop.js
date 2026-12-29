@@ -1,0 +1,1 @@
+function s(xs){let o="";for(let i=0;i<xs.length;i++){switch(xs[i]){case 0:o+="z";break;case 1:o+="a";break;case 2:o+="b";break;case 3:continue;case 4:o+="d";break;case 5:o+="e";break;case 6:return o+"!";default:o+="?";}o+=",";}return o;} console.log(s([0,1,2,3,4,5,9]),s([1,6,2]));

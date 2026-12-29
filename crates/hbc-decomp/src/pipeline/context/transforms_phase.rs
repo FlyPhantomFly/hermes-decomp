@@ -496,6 +496,7 @@ impl PipelineContext {
         for stmts in all_ir.values_mut() {
             let old = std::mem::take(stmts);
             *stmts = transforms::repair_switch_clobbers(old);
+            transforms::move_literals_after_their_parts(stmts);
         }
     }
 
@@ -512,6 +513,7 @@ impl PipelineContext {
             *stmts = transforms::fold_object_literals(old);
             let old = std::mem::take(stmts);
             *stmts = transforms::fold_array_literals(old);
+            transforms::move_literals_after_their_parts(stmts);
         }
 
         // Simplify Babel arguments-to-array copy pattern

@@ -13,6 +13,7 @@ mod inline;
 mod iterator_lower;
 pub mod logic_patterns;
 pub mod logic_simplify;
+mod loop_headers;
 mod module_hoist;
 mod name_inference;
 pub mod objects;
@@ -52,9 +53,12 @@ pub use inline::{
     rename_reserved_words, simplify_arguments_copy, strip_hermes_this,
 };
 pub use logic_simplify::simplify_logic_advanced;
+pub use loop_headers::settle_loop_headers;
 pub use module_hoist::hoist_module_loaders;
 pub use name_inference::infer_names;
-pub use objects::{fold_slot_index_fills, transform_object_literals};
+pub use objects::{
+    fold_slot_index_fills, move_literals_after_their_parts, transform_object_literals,
+};
 mod collapse_registry;
 pub use collapse_registry::collapse_metro_registry;
 pub use logic_patterns::transform_logic;

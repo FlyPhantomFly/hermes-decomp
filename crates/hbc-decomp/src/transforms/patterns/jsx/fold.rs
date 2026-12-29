@@ -1,7 +1,8 @@
 use crate::ir::{
-    map_nested_bodies_mut, AssignTarget, Binding, Expression, ObjectProperty, PropertyKey,
-    Statement, Value,
+    map_nested_bodies_mut, stmt_has_side_effects, AssignTarget, Binding, Expression,
+    ObjectProperty, PropertyKey, Statement, Value,
 };
+use crate::transforms::objects::{bindings_read, mentions};
 use std::collections::BTreeMap;
 
 // Fold a straight-line run of `obj.prop = value` into the object `obj` holds,
@@ -26,7 +27,9 @@ pub(super) fn fold_prop_assignments(stmts: Vec<Statement>) -> Vec<Statement> {
                     if let Some(Expression::Object { mut properties }) =
                         objects.get(&obj_name).cloned()
                     {
-                        if let Some(key) = ident_key(&target) {
+                        if !can_join_literal(&out, &obj_name, &value) {
+                            objects.remove(&obj_name);
+                        } else if let Some(key) = ident_key(&target) {
                             let later_is_jsx = matches!(&value, Expression::Call { callee, .. } if super::is_jsx_call(callee));
                             let already = properties.iter().any(|p| prop_key_eq(&p.key, &key));
                             if !(already && later_is_jsx) {
@@ -62,6 +65,37 @@ pub(super) fn fold_prop_assignments(stmts: Vec<Statement>) -> Vec<Statement> {
         }
     }
     out
+}
+
+// Whether `name.prop = value`, which comes after `stmts`, can be written into the
+// literal `name` was last given. Not when something read `name` since then
+// (`n = o.a; o.a = 1` is not `o = { a: 1 }; n = o.a`), nor when the value would
+// be evaluated ahead of a call or a store it follows.
+fn can_join_literal(stmts: &[Statement], name: &str, value: &Expression) -> bool {
+    let binding = Binding::Variable(name.to_string());
+    if bindings_read(value).contains(&binding) {
+        return false;
+    }
+    let simple = matches!(value, Expression::Value(_) | Expression::Function { .. });
+    for stmt in stmts.iter().rev() {
+        let defines = match stmt {
+            Statement::Let { name: n, .. } => n == name,
+            Statement::Assign {
+                target: AssignTarget::Binding(b),
+                ..
+            } => *b == binding,
+            _ => false,
+        };
+        if defines {
+            return true;
+        }
+        let stores = matches!(stmt, Statement::Assign { target, .. }
+            if !matches!(target, AssignTarget::Binding(_)));
+        if mentions(stmt, &binding) || (!simple && (stores || stmt_has_side_effects(stmt))) {
+            return false;
+        }
+    }
+    false
 }
 
 fn member_var_target(target: &AssignTarget) -> Option<String> {

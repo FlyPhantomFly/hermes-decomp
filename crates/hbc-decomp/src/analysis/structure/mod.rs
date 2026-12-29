@@ -7,6 +7,9 @@ use crate::analysis::loops::LoopInfo;
 use crate::ir::{BlockId, CfgExceptionHandler, Expression, Statement};
 use std::collections::{BTreeMap, HashSet};
 
+// Marks the statements of a loop header that were written before the loop.
+pub const LOOP_HEADER_MARK: &str = "loop header";
+
 // Context passed through recursive structure recovery, avoiding 8-parameter functions.
 pub(crate) struct RecoveryCtx<'a> {
     pub cfg: &'a crate::ir::CFG,
@@ -23,6 +26,14 @@ pub(crate) struct RecoveryCtx<'a> {
     // any. A `break` out of the innermost loop from inside it needs the loop's
     // label, or it would only leave the switch.
     pub switch_loop_depth: Option<usize>,
+    // Blocks that an enclosing statement emits after itself, with the depth of
+    // the loop stack there. Reaching one of the same depth means "fall through".
+    pub fences: Vec<(BlockId, usize)>,
+    // The blocks whose recovery is under way, outermost first.
+    pub path: Vec<BlockId>,
+    // How many more statements may be repeated to give each path that shares
+    // a block its own copy.
+    pub copy_budget: usize,
 }
 
 impl RecoveryCtx<'_> {

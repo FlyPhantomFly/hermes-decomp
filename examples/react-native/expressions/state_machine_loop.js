@@ -1,0 +1,1 @@
+function s(){let st=0,o="";while(true){switch(st){case 0:o+="a";st=2;break;case 1:o+="b";st=3;break;case 2:o+="c";st=1;break;case 3:o+="d";st=4;break;case 4:o+="e";st=5;break;case 5:return o;}}} console.log(s());

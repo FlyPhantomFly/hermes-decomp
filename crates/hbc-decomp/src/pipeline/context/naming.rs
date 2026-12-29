@@ -159,6 +159,7 @@ impl PipelineContext {
             }
         }
         let mut global_analysis = crate::analysis::run_ipa(all_ir, registry, &func_name_index);
+        drop_colliding_param_names(all_ir, &mut global_analysis.param_names);
         log::debug!("[pipeline] IPA: {:.2?}", t.elapsed());
 
         // A module factory is called by Metro alone, so no call site names its
@@ -287,7 +288,9 @@ impl PipelineContext {
 
             for _ in 0..MAX_DEEP_NAMING_ITERATIONS {
                 let pass = crate::analysis::run_ipa(all_ir, registry, &func_name_index);
-                let added = merge_param_names(&mut global_analysis.param_names, pass.param_names);
+                let mut found = pass.param_names;
+                drop_colliding_param_names(all_ir, &mut found);
+                let added = merge_param_names(&mut global_analysis.param_names, found);
 
                 // The missing feedback loop: parameter names live only in
                 // `global_analysis.param_names` and were baked into the IR at render
@@ -496,6 +499,48 @@ fn module_content_hash(stmts: &[Statement], dep_count: usize, file: &BytecodeFil
 // Bounded fixed point for the deep-mode naming convergence loop. Convergence is
 // typically 2-3 passes; the cap is a backstop.
 const MAX_DEEP_NAMING_ITERATIONS: usize = 6;
+
+// A parameter does not take a name the body already gives to a variable of its
+// own: `arr = list.pop()` with the parameter called `arr` too would overwrite
+// the parameter. Such a parameter keeps `argN`.
+fn drop_colliding_param_names(
+    all_ir: &BTreeMap<u32, Vec<Statement>>,
+    param_names: &mut BTreeMap<u32, Vec<Option<String>>>,
+) {
+    use crate::ir::{AssignTarget, Binding, Visitor};
+    struct Bound(std::collections::HashSet<String>);
+    impl<'a> Visitor<'a> for Bound {
+        fn visit_statement(&mut self, stmt: &'a Statement) {
+            if let Statement::Let { name, .. } = stmt {
+                self.0.insert(name.clone());
+            }
+            self.walk_statement(stmt);
+        }
+        fn visit_assign_target(&mut self, target: &'a AssignTarget) {
+            if let AssignTarget::Binding(Binding::Variable(name)) = target {
+                self.0.insert(name.clone());
+            }
+            self.walk_assign_target(target);
+        }
+    }
+    for (fid, names) in param_names {
+        let Some(stmts) = all_ir
+            .get(fid)
+            .filter(|_| names.iter().any(Option::is_some))
+        else {
+            continue;
+        };
+        let mut bound = Bound(std::collections::HashSet::new());
+        for stmt in stmts {
+            bound.visit_statement(stmt);
+        }
+        for name in names {
+            if name.as_ref().is_some_and(|n| bound.0.contains(n)) {
+                *name = None;
+            }
+        }
+    }
+}
 
 // Fill parameter-name slots in `dst` from `src`, a later IPA pass. An empty slot
 // takes the new name, and so does a slot holding a generic placeholder: the first

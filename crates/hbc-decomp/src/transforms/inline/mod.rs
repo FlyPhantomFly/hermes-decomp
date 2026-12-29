@@ -97,6 +97,9 @@ impl MutVisitor for ExpressionInliner {
         // Pending assignments with side effects: (register, statement, expression value)
         let mut pending: Vec<(u32, Statement, Expression)> = Vec::new();
 
+        // Registers holding a literal created in this list.
+        let mut fresh: HashSet<u32> = HashSet::new();
+
         // Definitions activated by an enclosing statement stay active for this
         // whole list: the enclosing statement's single use may sit anywhere in
         // it, not only in its first statement.
@@ -107,6 +110,7 @@ impl MutVisitor for ExpressionInliner {
 
         for mut stmt in old_stmts {
             let has_side_effects = crate::ir::stmt_has_side_effects(&stmt);
+            let store = stored_object(&stmt);
 
             let mut kept_pending = Vec::new();
             for (r, s, expr) in pending {
@@ -123,7 +127,10 @@ impl MutVisitor for ExpressionInliner {
                         // path). Keep the definition where it is.
                         result.push(s);
                     }
-                } else if has_side_effects || stmt_redefines_source(&stmt, &expr) {
+                } else if has_side_effects
+                    || stmt_redefines_source(&stmt, &expr)
+                    || store.is_some_and(|object| store_may_change(object, &expr, &fresh))
+                {
                     // Flush to output: either this statement has side effects
                     // (ordering must be preserved), or it redefines a register
                     // that the pending value reads, inlining the value at a
@@ -147,6 +154,14 @@ impl MutVisitor for ExpressionInliner {
             // assignment dropped), so a use after the body's first statement,
             // or in an `else` arm, read a register nothing assigned.
             self.definitions.clone_from(&outer);
+
+            if let Statement::Assign {
+                target: AssignTarget::Binding(Binding::Register(r)),
+                value: Expression::Object { .. } | Expression::Array { .. },
+            } = &stmt
+            {
+                fresh.insert(*r);
+            }
 
             // Process the resulting statement for potential new pending
             if let Statement::Assign {
@@ -317,6 +332,49 @@ fn is_iterator_next_call(value: &Expression) -> bool {
         }
     }
     false
+}
+
+// The object a statement stores into (`o.a = x`, `o[k] = x`).
+fn stored_object(stmt: &Statement) -> Option<&Expression> {
+    match stmt {
+        Statement::Assign {
+            target: AssignTarget::Member { object, .. } | AssignTarget::Index { object, .. },
+            ..
+        } => Some(object),
+        _ => None,
+    }
+}
+
+// Whether a store into `object` can change what `value` gives when it is
+// evaluated after the store instead of before it. `old = o.n; o.n = 1; f(old)`
+// must not become `o.n = 1; f(o.n)`. Filling in a literal that was just created
+// changes nothing but that literal, so a value that has nothing to do with such
+// a literal may cross it.
+fn store_may_change(object: &Expression, value: &Expression, fresh: &HashSet<u32>) -> bool {
+    if matches!(object, Expression::Value(Value::Binding(Binding::Register(r))) if fresh.contains(r))
+    {
+        let mut regs = HashSet::new();
+        collect_read_regs(value, &mut regs);
+        return !regs.is_disjoint(fresh);
+    }
+    if value.has_side_effects() {
+        return true;
+    }
+    struct ReadsMemory(bool);
+    impl<'a> Visitor<'a> for ReadsMemory {
+        fn visit_expression(&mut self, expr: &'a Expression) {
+            // A property of the global object is a builtin or a module-level name.
+            if let Expression::Member { object, .. } = expr {
+                if !matches!(object.as_ref(), Expression::Value(Value::Global)) {
+                    self.0 = true;
+                }
+            }
+            self.walk_expression(expr);
+        }
+    }
+    let mut reads = ReadsMemory(false);
+    reads.visit_expression(value);
+    reads.0
 }
 
 fn stmt_redefines_source(stmt: &Statement, value: &Expression) -> bool {
@@ -504,6 +562,25 @@ mod tests {
         let out = inline_expressions(stmts);
         assert_no_dangling_read(&out);
         assert_eq!(out.len(), 2, "{}", render(&out));
+    }
+
+    #[test]
+    fn a_property_read_does_not_cross_a_store() {
+        // r0 = o.n; o.n = 1; f(r0)
+        let stmts = vec![
+            Statement::assign_reg(0, member(var("o"), "n")),
+            Statement::Assign {
+                target: AssignTarget::Member {
+                    object: var("o"),
+                    property: "n".into(),
+                },
+                value: Expression::constant(Constant::Integer(1)),
+            },
+            call("f", vec![reg(0)]),
+        ];
+        let out = inline_expressions(stmts);
+        assert_eq!(out.len(), 3, "{}", render(&out));
+        assert!(render(&out[2..]).contains("r0"), "{}", render(&out));
     }
 
     #[test]

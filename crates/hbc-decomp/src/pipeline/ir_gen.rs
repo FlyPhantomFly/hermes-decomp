@@ -120,7 +120,8 @@ pub fn generate_ir(
         let s = transforms::detect_for_in_loops(s);
         // Array destructuring shares the iterator protocol; match it here, before
         // inlining folds the iterator registers away.
-        transforms::detect_iterator_destructuring(s)
+        let s = transforms::detect_iterator_destructuring(s);
+        transforms::settle_loop_headers(s)
     } else {
         statements
     };
