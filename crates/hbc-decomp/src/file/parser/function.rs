@@ -114,8 +114,13 @@ pub fn parse_function_headers(
                 let non_ptr_reg_count = ((raw >> 59) & ((1u128 << 5) - 1)) as u32;
                 let frame_size = ((raw >> 64) & 0xff) as u32;
                 let read_cache_size = ((raw >> 72) & 0xff) as u8;
-                let write_cache_size = ((raw >> 80) & 0x3f) as u8;
-                let num_cache_new_object = ((raw >> 86) & 0x1) as u8;
+                // tooling-eval local patch: v99 has WriteCacheSize:7 (bits 80-86) and
+                // no NumCacheNewObject bit; v97/98 use 6 + 1.
+                let (write_cache_size, num_cache_new_object) = if header.version >= 99 {
+                    (((raw >> 80) & 0x7f) as u8, 0u8)
+                } else {
+                    (((raw >> 80) & 0x3f) as u8, ((raw >> 86) & 0x1) as u8)
+                };
                 let private_name_cache_size = ((raw >> 87) & 0x1) as u8;
                 let flags = ((raw >> 88) & 0xff) as u8;
 
@@ -211,17 +216,17 @@ fn parse_large_header_modern(
         frame_size: reader.read_u32()?,
         read_cache_size: reader.read_u8()?,
         write_cache_size: reader.read_u8()?,
-        num_cache_new_object: reader.read_u8()?,
-        private_name_cache_size: 0,
-        flags: 0,
+        // v97 and v98 have a NumCacheNewObject byte here; v99 dropped it
+        // (BytecodeFileFormat.h of hermes-v260318099.0.4).
+        num_cache_new_object: if version < FIRST_VERSION_WITH_SHORT_LARGE_HEADER {
+            reader.read_u8()?
+        } else {
+            0
+        },
+        private_name_cache_size: reader.read_u8()?,
+        flags: reader.read_u8()?,
         info_offset: 0,
     };
-    // Which cache field v99 dropped is not known (neither is used by the
-    // decompiler); the remaining byte is kept as num_cache_new_object.
-    if version < FIRST_VERSION_WITH_SHORT_LARGE_HEADER {
-        header.private_name_cache_size = reader.read_u8()?;
-    }
-    header.flags = reader.read_u8()?;
 
     // The FunctionInfo (exception handler table, then debug info) is laid out
     // immediately after the large header, 4-byte aligned. HBC >=97 small headers

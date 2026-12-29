@@ -858,7 +858,7 @@
         "Reg8",
         "Reg8",
         "UInt8",
-        "UInt16S"
+        "UInt16"
       ],
       "IsJump": false
     },
@@ -2157,5 +2157,5 @@
     }
   ],
   "AbstractDefinitions": [],
-  "GitCommitHash": "913d31acd10aff31e0856657c9c566c3e72bd24a"
+  "GitCommitHash": "d412d3bd851278712c20cca25d094e32641a0465"
 }

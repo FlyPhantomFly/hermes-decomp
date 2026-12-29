@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use super::cleanup::cleanup_noise;
 use super::counting::{
     apply_pending_to_stmt, count_var_defs_uses, flush_pending, remove_used_from_pending,
-    substitute_vars_in_expr,
+    substitute_vars_in_expr, substitute_vars_in_stmt,
 };
 
 // Inline named variables (tmp*, closure_*, etc.) that are assigned once and used once,
@@ -135,10 +135,19 @@ pub fn inline_named_variables_keeping(
         .map(|(name, _)| name.clone())
         .collect();
 
+    // Multi-use definitions are folded into their uses, but uses inside a loop
+    // are only reached for constants (Phase 3), so a folded `t = o.traits.err`
+    // read in a loop body left `t` undeclared. A non-constant value can also
+    // change between iterations, so such a definition stays a variable.
+    let read_in_loop = nonconstant_defs_read_in_loops(&stmts);
     let multi_use_candidates: std::collections::HashSet<String> = def_count
         .iter()
         .filter(|(name, &defs)| {
-            if defs != 1 || !is_inlinable_name(name) || keep.contains(*name) {
+            if defs != 1
+                || !is_inlinable_name(name)
+                || keep.contains(*name)
+                || read_in_loop.contains(*name)
+            {
                 return false;
             }
             let uses = use_count.get(*name).copied().unwrap_or(0);
@@ -275,6 +284,12 @@ fn inline_named_with_candidates(
             } else {
                 let mut stmt = stmt;
                 apply_pending_to_stmt(&mut stmt, &mut pending);
+                // A folded multi-use definition must reach this value too:
+                // `fn = o.fn; if (fn != null) { str = fn(1); }` dropped the
+                // definition but left `str = fn(1)` reading an unbound `fn`.
+                if !multi_use_defs.is_empty() {
+                    apply_multi_use_to_stmt(&mut stmt, &multi_use_defs);
+                }
                 result.push(stmt);
             }
         } else {
@@ -293,6 +308,29 @@ fn inline_named_with_candidates(
     // Phase 3: Recurse into sub-blocks to apply inlining there too, reusing the
     // whole-function candidate sets and the definitions folded before the block.
     for (i, stmt) in result.iter_mut().enumerate() {
+        // A loop body is not recursed into (see `recurse_inline_blocks`), but a
+        // constant folded away before the loop must still reach its uses there:
+        // the definition is gone, so a skipped use would name an undeclared
+        // variable (`delete cfg[str6]` inside a generator's `while (true)`).
+        // A constant never changes, so substituting it per iteration is sound.
+        if is_loop(stmt) {
+            // A name the loop itself assigns (a for-in/for-of binding, or a write in the
+            // body) is not constant across iterations: `key = undefined; for (key in o)`.
+            let reassigned = assigned_variable_names(stmt);
+            let consts: BTreeMap<String, Expression> = multi_use_defs
+                .iter()
+                .filter(|(name, value)| {
+                    is_constant_expr(value)
+                        && def_pos.get(*name).is_none_or(|p| *p <= i)
+                        && !reassigned.contains(name)
+                })
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            if !consts.is_empty() {
+                substitute_vars_in_stmt(stmt, &consts);
+            }
+            continue;
+        }
         if !has_nested_bodies(stmt) {
             continue;
         }
@@ -347,6 +385,17 @@ fn recurse_inline_blocks(
             )
         }),
     }
+}
+
+fn is_loop(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::While { .. }
+            | Statement::DoWhile { .. }
+            | Statement::For { .. }
+            | Statement::ForIn { .. }
+            | Statement::ForOf { .. }
+    )
 }
 
 fn has_nested_bodies(stmt: &Statement) -> bool {
@@ -478,6 +527,55 @@ fn assigned_variable_names(stmt: &Statement) -> Vec<String> {
     let mut c = C(Vec::new());
     c.visit_statement(stmt);
     c.0
+}
+
+// Names read anywhere inside a loop (condition, header or body, at any depth)
+// whose definition somewhere in `stmts` is not a plain constant.
+fn nonconstant_defs_read_in_loops(stmts: &[Statement]) -> std::collections::HashSet<String> {
+    use crate::ir::Visitor;
+    use std::collections::HashSet;
+    #[derive(Default)]
+    struct C {
+        loop_depth: usize,
+        read_in_loop: HashSet<String>,
+        nonconstant: HashSet<String>,
+    }
+    impl<'a> Visitor<'a> for C {
+        fn visit_statement(&mut self, stmt: &'a Statement) {
+            match stmt {
+                Statement::Assign {
+                    target: AssignTarget::Binding(Binding::Variable(name)),
+                    value,
+                }
+                | Statement::Let { name, value, .. } => {
+                    if !is_constant_expr(value) {
+                        self.nonconstant.insert(name.clone());
+                    }
+                }
+                _ => {}
+            }
+            let is_loop = is_loop(stmt);
+            self.loop_depth += usize::from(is_loop);
+            self.walk_statement(stmt);
+            self.loop_depth -= usize::from(is_loop);
+        }
+        fn visit_expression(&mut self, e: &'a Expression) {
+            if self.loop_depth > 0 {
+                if let Expression::Value(Value::Binding(Binding::Variable(n))) = e {
+                    self.read_in_loop.insert(n.clone());
+                }
+            }
+            self.walk_expression(e);
+        }
+    }
+    let mut c = C::default();
+    for s in stmts {
+        c.visit_statement(s);
+    }
+    c.read_in_loop
+        .intersection(&c.nonconstant)
+        .cloned()
+        .collect()
 }
 
 fn expr_reads_variable(expr: &Expression, name: &str) -> bool {
@@ -711,5 +809,68 @@ mod pending_order_tests {
         let rendered: Vec<String> = out.iter().map(|s| s.to_string()).collect();
         let calls = rendered.iter().filter(|s| s.contains("f()")).count();
         assert_eq!(calls, 1, "f() rendered once: {rendered:?}");
+    }
+
+    #[test]
+    fn a_value_stored_through_a_member_is_emitted_once() {
+        // tmp = f(); g.x = tmp   (a single use, in a member store)
+        let stmts = vec![
+            assign("tmp", call("f")),
+            Statement::Assign {
+                target: AssignTarget::Member {
+                    object: var("g"),
+                    property: "x".to_string(),
+                },
+                value: var("tmp"),
+            },
+        ];
+        let out = inline_named_variables(stmts);
+        let rendered: Vec<String> = out.iter().map(|s| s.to_string()).collect();
+        let calls = rendered.iter().filter(|s| s.contains("f()")).count();
+        assert_eq!(calls, 1, "f() rendered once: {rendered:?}");
+    }
+
+    #[test]
+    fn a_multi_use_member_read_reaches_an_assignment_to_another_variable() {
+        // fn = o.fn; if (fn != null) { str = fn(1); } if (str == null) str = "no"; return str
+        // (`o?.fn?.(1)` after the Hermes `this` was stripped). The definition is
+        // folded into its uses; the call assigned to `str` must get it as well.
+        let member = Expression::member(var("o"), "fn");
+        let stmts = vec![
+            assign("fn", member.clone()),
+            Statement::If {
+                condition: Expression::binary(
+                    crate::ir::BinaryOp::Neq,
+                    var("fn"),
+                    Expression::constant(Constant::Null),
+                ),
+                then_body: vec![assign(
+                    "str",
+                    Expression::call(var("fn"), vec![Expression::constant(Constant::Integer(1))]),
+                )],
+                else_body: vec![],
+            },
+            Statement::If {
+                condition: Expression::binary(
+                    crate::ir::BinaryOp::Eq,
+                    var("str"),
+                    Expression::constant(Constant::Null),
+                ),
+                then_body: vec![assign(
+                    "str",
+                    Expression::constant(Constant::String("no".into())),
+                )],
+                else_body: vec![],
+            },
+            Statement::Return(Some(var("str"))),
+        ];
+        let out = inline_named_variables(stmts);
+        let text = crate::transforms::Codegen::new(Default::default()).generate_statements(&out);
+        let defined = out.iter().any(|s| matches!(s,
+            Statement::Assign { target: AssignTarget::Binding(Binding::Variable(n)), .. } if n == "fn"));
+        assert!(
+            defined || !text.contains("= fn(1)"),
+            "`fn` read with no definition: {text}"
+        );
     }
 }

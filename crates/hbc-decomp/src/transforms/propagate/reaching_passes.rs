@@ -59,8 +59,6 @@ pub fn resolve_global_reads(cfg: &mut CFG) {
             }
         }
 
-        // Kept up to date per definition; see `split_live_ranges`.
-        let mut copies = global_copies(&reaching);
         let block = match cfg.get_mut(block_id) {
             Some(b) => b,
             None => continue,
@@ -69,6 +67,7 @@ pub fn resolve_global_reads(cfg: &mut CFG) {
         let mut new_stmts = Vec::with_capacity(stmts.len());
 
         for (i, stmt) in stmts.into_iter().enumerate() {
+            let copies = global_copies(&reaching);
             let new_stmt = if copies.is_empty() {
                 stmt
             } else {
@@ -80,21 +79,20 @@ pub fn resolve_global_reads(cfg: &mut CFG) {
                 ..
             } = &new_stmt
             {
-                let site = DefSite {
-                    block: block_id,
-                    stmt_index: i,
-                    register: *r,
-                };
-                if global_defs.contains(&site) {
-                    copies.insert(*r, Expression::Value(Value::Global));
-                } else {
-                    copies.remove(r);
-                }
+                reaching.insert(
+                    *r,
+                    vec![DefSite {
+                        block: block_id,
+                        stmt_index: i,
+                        register: *r,
+                    }],
+                );
             }
             new_stmts.push(new_stmt);
         }
 
         // Terminator reads see the post-last-statement reaching set.
+        let copies = global_copies(&reaching);
         if let Some(block) = cfg.get_mut(block_id) {
             block.statements = new_stmts;
             if !copies.is_empty() {
@@ -195,20 +193,29 @@ pub fn propagate_copies(cfg: &mut CFG) {
 
     // Pass 1, record each copy's source-register reaching set at the copy point.
     let mut signatures: HashMap<u32, HashSet<DefSite>> = HashMap::new();
+    // Copy targets by the position of their copy statement, so each statement
+    // looks up its own copies instead of scanning all of them.
+    let mut site_copies: HashMap<(BlockId, usize), Vec<u32>> = HashMap::new();
+    for (a, site) in &copy_sites {
+        site_copies
+            .entry((site.block, site.stmt_index))
+            .or_default()
+            .push(*a);
+    }
     for block in cfg.blocks() {
         let mut cur = per_reg_reaching(block.id);
         for (i, stmt) in block.statements.iter().enumerate() {
+            if let Some(targets) = site_copies.get(&(block.id, i)) {
+                for a in targets {
+                    let b = &copies[a];
+                    signatures.insert(*a, cur.get(b).cloned().unwrap_or_default());
+                }
+            }
             if let Statement::Assign {
                 target: AssignTarget::Binding(Binding::Register(r)),
                 ..
             } = stmt
             {
-                let here = copy_sites
-                    .get(r)
-                    .is_some_and(|s| s.block == block.id && s.stmt_index == i);
-                if let (true, Some(b)) = (here, copies.get(r)) {
-                    signatures.insert(*r, cur.get(b).cloned().unwrap_or_default());
-                }
                 let mut set = HashSet::new();
                 set.insert(DefSite {
                     block: block.id,
@@ -220,35 +227,41 @@ pub fn propagate_copies(cfg: &mut CFG) {
         }
     }
 
-    // A copy `a = b` applies only where the reaching set of `b` still matches
-    // the signature recorded at the copy.
-    let unchanged = |a: u32, now: Option<&HashSet<DefSite>>| -> bool {
-        signatures.get(&a).is_some_and(|sig| match now {
-            Some(now) => now == sig,
-            None => sig.is_empty(),
-        })
+    // The active substitution map (`a` -> `b`) at the current program point:
+    // a copy applies only where its source's reaching set still matches the
+    // signature recorded at the copy.
+    let applies = |a: u32, b: u32, cur: &HashMap<u32, HashSet<DefSite>>| -> bool {
+        match (signatures.get(&a), cur.get(&b)) {
+            (Some(sig), Some(now)) => now == sig,
+            (Some(sig), None) => sig.is_empty(),
+            (None, _) => false,
+        }
     };
-    let read = |b: u32| Expression::Value(Value::Binding(Binding::Register(b)));
-    let mut copies_of: HashMap<u32, Vec<u32>> = HashMap::new();
+    let copy_expr = |b: u32| Expression::Value(Value::Binding(Binding::Register(b)));
+    let active_map = |cur: &HashMap<u32, HashSet<DefSite>>| -> BTreeMap<u32, Expression> {
+        copies
+            .iter()
+            .filter(|(a, b)| applies(**a, **b, cur))
+            .map(|(a, b)| (*a, copy_expr(*b)))
+            .collect()
+    };
+    // Copy targets by source register: a write to `b` can only change whether
+    // the copies reading `b` apply, so the map is updated for those alone
+    // instead of being rebuilt from every copy at every statement.
+    let mut by_source: HashMap<u32, Vec<u32>> = HashMap::new();
     for (a, b) in &copies {
-        copies_of.entry(*b).or_default().push(*a);
+        by_source.entry(*b).or_default().push(*a);
     }
 
     // Pass 2, substitute uses.
     for block_id in cfg.block_ids().collect::<Vec<_>>() {
-        let cur = per_reg_reaching(block_id);
-        // The active substitution map (`a` -> `b`) at the current point. Only a
-        // definition of `b` can change whether `a` is in it.
-        let mut active: BTreeMap<u32, Expression> = copies
-            .iter()
-            .filter(|(a, b)| unchanged(**a, cur.get(*b)))
-            .map(|(a, b)| (*a, read(*b)))
-            .collect();
+        let mut cur = per_reg_reaching(block_id);
         let stmts = match cfg.get_mut(block_id) {
             Some(b) => std::mem::take(&mut b.statements),
             None => continue,
         };
         let mut new_stmts = Vec::with_capacity(stmts.len());
+        let mut active = active_map(&cur);
         for (i, stmt) in stmts.into_iter().enumerate() {
             let new_stmt = if active.is_empty() {
                 stmt
@@ -266,11 +279,14 @@ pub fn propagate_copies(cfg: &mut CFG) {
                     stmt_index: i,
                     register: *r,
                 });
-                for a in copies_of.get(r).into_iter().flatten() {
-                    if unchanged(*a, Some(&set)) {
-                        active.insert(*a, read(*r));
-                    } else {
-                        active.remove(a);
+                cur.insert(*r, set);
+                if let Some(targets) = by_source.get(r) {
+                    for &a in targets {
+                        if applies(a, *r, &cur) {
+                            active.insert(a, copy_expr(*r));
+                        } else {
+                            active.remove(&a);
+                        }
                     }
                 }
             }

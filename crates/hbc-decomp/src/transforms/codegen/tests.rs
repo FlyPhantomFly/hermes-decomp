@@ -436,3 +436,38 @@ mod nested_write_import_tests {
         );
     }
 }
+
+#[test]
+fn chained_global_alias_binding_is_kept() {
+    use crate::ir::{PropertyKey, Value};
+    let global_json = Expression::Member {
+        object: Box::new(Expression::Value(Value::Global)),
+        property: PropertyKey::Ident("JSON".into()),
+        optional: false,
+    };
+    let value = Expression::Member {
+        object: Box::new(global_json),
+        property: PropertyKey::Ident("stringify".into()),
+        optional: false,
+    };
+    assert!(!Codegen::is_global_alias_def("stringify", &value));
+    let direct = Expression::Member {
+        object: Box::new(Expression::Value(Value::Global)),
+        property: PropertyKey::Ident("JSON".into()),
+        optional: false,
+    };
+    assert!(Codegen::is_global_alias_def("JSON", &direct));
+}
+
+#[test]
+fn test_inc_dec_print_as_update_not_plus_one() {
+    // `x + 1` throws on a BigInt, so Inc/Dec must print as `++`/`--`.
+    use crate::ir::{Binding, UnaryOp, Value};
+    let reg = || Expression::Value(Value::Binding(Binding::Register(0)));
+    let mut codegen = Codegen::new(CodegenOptions::new());
+    let inc = Statement::let_stmt("a", Expression::unary(UnaryOp::Inc, reg()));
+    let dec = Statement::let_stmt("b", Expression::unary(UnaryOp::Dec, reg()));
+    let out = codegen.generate_statements(&[inc, dec]);
+    assert!(out.contains("let a = ++r0;"), "{out}");
+    assert!(out.contains("let b = --r0;"), "{out}");
+}
