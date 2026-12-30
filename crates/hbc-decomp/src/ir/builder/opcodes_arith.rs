@@ -31,6 +31,19 @@ pub fn handle_binary_op(name: &str, inst: &Instruction) -> Option<Statement> {
     })
 }
 
+// `Imul` (HBC 100) is the compiler's opcode for `Math.imul(a, b)`.
+pub fn handle_imul(inst: &Instruction) -> Option<Statement> {
+    let dst = get_reg(&inst.operands, 0)?;
+    let left = reg_expr(&inst.operands, 1)?;
+    let right = reg_expr(&inst.operands, 2)?;
+    let math = Expression::member(Expression::Value(crate::ir::Value::Global), "Math");
+
+    Some(Statement::Assign {
+        target: AssignTarget::Binding(Binding::Register(dst)),
+        value: Expression::call(Expression::member(math, "imul"), vec![left, right]),
+    })
+}
+
 // Handle comparison opcodes.
 pub fn handle_comparison(name: &str, inst: &Instruction) -> Option<Statement> {
     let dst = get_reg(&inst.operands, 0)?;

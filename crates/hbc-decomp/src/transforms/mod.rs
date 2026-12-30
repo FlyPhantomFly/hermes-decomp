@@ -72,6 +72,7 @@ pub use patterns::{
 };
 pub use propagate::{propagate, propagate_copies, resolve_global_reads, PropagationConfig};
 pub use simplify::{simplify_expr, simplify_statements, simplify_stmt};
+pub(crate) use spread_rest::is_builtin_call;
 pub use spread_rest::transform_spread_rest;
 pub use ssa::transform_to_ssa;
 pub use ternary_returns::optimize_ternary_returns;

@@ -307,7 +307,7 @@ fn alias_copy(stmt: &Statement, arrs: &std::collections::HashSet<u32>) -> Option
 // If `value` is a call to `HermesBuiltin.<name>(...)`, return its arguments. The
 // callee object is lowered as `globalThis.HermesBuiltin` (Member on Global) or a
 // bare `HermesBuiltin` variable.
-pub(super) fn is_builtin_call(value: &Expression, name: &str) -> Option<Vec<Expression>> {
+pub(crate) fn is_builtin_call(value: &Expression, name: &str) -> Option<Vec<Expression>> {
     if let Expression::Call { callee, arguments } = value {
         if let Expression::Member {
             object,

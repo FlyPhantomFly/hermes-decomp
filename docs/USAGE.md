@@ -16,7 +16,7 @@ Binary: **`hermes-decomp`**. Input: a `.hbc` or React Native `.bundle`.
 
 ```bash
 hermes-decomp info app.hbc
-hermes-decomp versions          # HBC opcode tables 40-99
+hermes-decomp versions          # HBC opcode tables 40-100
 ```
 
 ### Disasm

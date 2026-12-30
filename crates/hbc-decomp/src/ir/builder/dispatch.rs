@@ -145,6 +145,7 @@ fn try_arith_handlers(name: &str, inst: &Instruction) -> Option<FlowResult> {
         "Add" | "AddN" | "AddS" | "Sub" | "SubN" | "Mul" | "MulN" | "Div" | "DivN" | "Mod"
         | "BitAnd" | "BitOr" | "BitXor" | "LShift" | "Shl" | "RShift" | "Shr" | "URshift"
         | "UShr" => handle_binary_op(name, inst).map(FlowResult::Statement),
+        "Imul" => handle_imul(inst).map(FlowResult::Statement),
         "Eq" | "StrictEq" | "Neq" | "StrictNeq" | "Less" | "LessEq" | "Greater" | "GreaterEq" => {
             handle_comparison(name, inst).map(FlowResult::Statement)
         }
@@ -289,7 +290,8 @@ fn try_obj_handlers(
         "NewObjectWithBuffer" | "NewObjectWithBufferLong" => {
             handle_new_object_with_buffer(inst, file, resolve_strings).map(FlowResult::Statement)
         }
-        "NewArray" | "NewFastArray" => handle_new_array(inst).map(FlowResult::Statement),
+        "NewArray" => handle_new_array(inst).map(FlowResult::Statement),
+        "NewFastArray" => handle_new_fast_array(inst).map(FlowResult::Statement),
         "NewArrayWithBuffer" | "NewArrayWithBufferLong" => {
             handle_new_array_with_buffer(inst, file).map(FlowResult::Statement)
         }

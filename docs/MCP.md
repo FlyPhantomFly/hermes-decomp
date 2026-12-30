@@ -61,4 +61,4 @@ Each HTTP connection gets its own isolated session.
 | `dead_code` | Unreachable from Metro roots |
 | `graphviz` | CFG of a function (DOT) |
 | `dump` / `dump_table` | Strings, headers, structural tables |
-| `list_versions` | Supported HBC versions (40-99) |
+| `list_versions` | Supported HBC versions (40-100) |

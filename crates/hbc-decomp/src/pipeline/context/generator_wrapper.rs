@@ -1,7 +1,16 @@
 // Detect thin generator wrappers that only create/return an inner function*.
 use crate::ir::Statement;
+use crate::transforms::is_builtin_call;
 
-pub(super) fn generator_wrapper_target(body: &[Statement]) -> Option<u32> {
+#[derive(Debug, PartialEq)]
+pub(super) struct WrapperTarget {
+    // The generator body the wrapper creates.
+    pub inner: u32,
+    // The wrapper is an `async function` that drives that generator.
+    pub is_async: bool,
+}
+
+pub(super) fn generator_wrapper_target(body: &[Statement]) -> Option<WrapperTarget> {
     use crate::ir::{AssignTarget, Expression, Value};
 
     // Skip comments and generator env-slot initializers that a v98 wrapper emits
@@ -83,7 +92,32 @@ pub(super) fn generator_wrapper_target(body: &[Statement]) -> Option<u32> {
         }
     };
 
-    match meaningful.as_slice() {
+    // HBC 100 has no inner function for an `async function`: it creates the
+    // generator object itself and hands it to the builtin,
+    // `return HermesBuiltin.spawnAsync((function*(){})())`.
+    // What stands in front of it keeps `this` and the parameters for the body,
+    // under whatever names they were given (`self = this`).
+    if let Some((Statement::Return(Some(e)), setup)) = body.split_last() {
+        let only_setup = setup.iter().all(|s| match s {
+            Statement::Comment(_) => true,
+            Statement::Let { value, .. }
+            | Statement::Assign {
+                target: AssignTarget::Binding(_),
+                value,
+            } => is_zero(value) || is_param_value(value),
+            _ => false,
+        });
+        if let Some([generator]) = is_builtin_call(e, "spawnAsync").as_deref() {
+            if only_setup {
+                return Some(WrapperTarget {
+                    inner: inner_gen_id(generator)?,
+                    is_async: true,
+                });
+            }
+        }
+    }
+
+    let inner = match meaningful.as_slice() {
         // return function*() { ... }  OR  return (function*(){})()
         [Statement::Return(Some(e))] => inner_gen_id(e),
         // r = function*() { ... }; return r
@@ -135,7 +169,11 @@ pub(super) fn generator_wrapper_target(body: &[Statement]) -> Option<u32> {
             inner_gen_id(value)
         }
         _ => None,
-    }
+    };
+    inner.map(|inner| WrapperTarget {
+        inner,
+        is_async: false,
+    })
 }
 
 fn is_iterator_next(stmt: &Statement, name: &str) -> bool {
@@ -219,6 +257,38 @@ mod tests {
                 crate::ir::Binding::Variable("iter".into()),
             )))),
         ];
-        assert_eq!(generator_wrapper_target(&body), Some(9));
+        assert_eq!(
+            generator_wrapper_target(&body),
+            Some(WrapperTarget {
+                inner: 9,
+                is_async: false
+            })
+        );
+    }
+
+    #[test]
+    fn spawn_async_of_a_generator_object_is_an_async_wrapper() {
+        let keeps_this = Statement::Let {
+            name: "self".into(),
+            value: Expression::Value(Value::This),
+            kind: VarKind::Let,
+        };
+        let spawn = Expression::Call {
+            callee: Box::new(Expression::member(
+                Expression::Value(Value::Binding(crate::ir::Binding::Variable(
+                    "HermesBuiltin".into(),
+                ))),
+                "spawnAsync",
+            )),
+            arguments: vec![gen_call()],
+        };
+        let body = vec![keeps_this, Statement::Return(Some(spawn))];
+        assert_eq!(
+            generator_wrapper_target(&body),
+            Some(WrapperTarget {
+                inner: 9,
+                is_async: true
+            })
+        );
     }
 }

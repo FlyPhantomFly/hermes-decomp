@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(name = "hermes-dec")]
-#[command(about = "Hermes bytecode disassembler/decompiler (HBC versions 40-99)", long_about = None)]
+#[command(about = "Hermes bytecode disassembler/decompiler (HBC versions 40-100)", long_about = None)]
 pub struct Cli {
     /// Enable log tracing. Accepts an env_logger filter spec, e.g. `--log debug`,
     /// `--log trace`, or per-target `--log modname=trace,require=trace,closure=debug`.
@@ -40,7 +40,7 @@ pub enum Command {
         #[command(flatten)]
         format: FormatArgs,
     },
-    /// List all supported HBC opcode-table versions (40-99).
+    /// List all supported HBC opcode-table versions (40-100).
     Versions,
     /// Launch the interactive terminal UI (browse, search, decompile, diff).
     Tui {

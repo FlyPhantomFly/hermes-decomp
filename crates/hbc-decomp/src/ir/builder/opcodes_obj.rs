@@ -266,6 +266,19 @@ pub fn handle_new_array(inst: &Instruction) -> Option<Statement> {
     })
 }
 
+// NewFastArray's last operand is a capacity (HBC 100 put the prototype register
+// before it). The array starts empty, whatever the capacity.
+pub fn handle_new_fast_array(inst: &Instruction) -> Option<Statement> {
+    let dst = get_reg(&inst.operands, 0)?;
+
+    Some(Statement::Assign {
+        target: AssignTarget::Binding(Binding::Register(dst)),
+        value: Expression::Array {
+            elements: Vec::new(),
+        },
+    })
+}
+
 // Handle NewArrayWithBuffer opcode.
 pub fn handle_new_array_with_buffer(inst: &Instruction, file: &BytecodeFile) -> Option<Statement> {
     let dst = get_reg(&inst.operands, 0)?;

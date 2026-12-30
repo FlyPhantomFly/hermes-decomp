@@ -1,7 +1,7 @@
 // Transform pipeline stages (inline, async, generator collapse, folding).
 use super::super::ir_gen::convert_yields_to_awaits;
 use super::async_detection;
-use super::generator_wrapper::generator_wrapper_target;
+use super::generator_wrapper::{generator_wrapper_target, WrapperTarget};
 use super::PipelineContext;
 use crate::analysis::ClosureContext;
 use crate::file::BytecodeFile;
@@ -192,6 +192,22 @@ impl PipelineContext {
             .collect()
     }
 
+    // The stores of `this` and the parameters in an HBC 100 async wrapper. Here
+    // they may still be declarations (`let self = this`).
+    fn async_setup_captures(body: &[Statement]) -> Vec<Statement> {
+        use crate::ir::{Expression, Value};
+        body.iter()
+            .filter(|stmt| {
+                matches!(
+                    stmt,
+                    Statement::Let { value, .. } | Statement::Assign { value, .. }
+                        if matches!(value, Expression::Value(Value::Parameter(_) | Value::This))
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
     // Whether `body` ever reads `binding`. A capture the replacement body never
     // looks at is not a link between the two, it is a store to a name the output
     // does not otherwise mention, so keeping it would add the very kind of line
@@ -316,18 +332,23 @@ impl PipelineContext {
         // shape, not by the is_generator flag on the wrapper, is required.
         // `generator_wrapper_target` only matches Function{is_generator:true}, so
         // the inner is a generator even if analysis missed marking it earlier.
-        let mut replacements: Vec<(u32, u32, Vec<Statement>)> = Vec::new();
+        let mut replacements: Vec<(u32, u32, bool, Vec<Statement>)> = Vec::new();
         for (&fid, body) in all_ir.iter() {
-            if let Some(inner) = generator_wrapper_target(body) {
+            if let Some(WrapperTarget { inner, is_async }) = generator_wrapper_target(body) {
                 if inner != fid && all_ir.contains_key(&inner) {
-                    replacements.push((fid, inner, Self::parameter_captures(body)));
+                    let captures = if is_async {
+                        Self::async_setup_captures(body)
+                    } else {
+                        Self::parameter_captures(body)
+                    };
+                    replacements.push((fid, inner, is_async, captures));
                 }
             }
         }
         // Parameter captures held back from each collapsed wrapper, re-attached
         // once the state machine has been lifted.
         let mut wrapper_captures: BTreeMap<u32, Vec<Statement>> = BTreeMap::new();
-        for (fid, inner, captures) in replacements {
+        for (fid, inner, is_async, captures) in replacements {
             if let Some(inner_body) = all_ir.get(&inner).cloned() {
                 // The wrapper's body goes away, but the stores that put its
                 // parameters into the environment the generator reads are the only
@@ -344,6 +365,10 @@ impl PipelineContext {
                             target: crate::ir::AssignTarget::Binding(b),
                             ..
                         } => Self::body_reads_binding(&inner_body, b),
+                        Statement::Let { name, .. } => Self::body_reads_binding(
+                            &inner_body,
+                            &crate::ir::Binding::Variable(name.clone()),
+                        ),
                         _ => false,
                     })
                     .collect();
@@ -355,6 +380,9 @@ impl PipelineContext {
                 // inner was the CreateGenerator body (state machine / yields).
                 closure_ctx.mark_generator(fid);
                 closure_ctx.mark_generator(inner);
+                if is_async {
+                    closure_ctx.mark_async(fid);
+                }
                 // The inner body now lives in the wrapper; drop the standalone copy
                 // so it is not also emitted as an orphan function.
                 all_ir.remove(&inner);

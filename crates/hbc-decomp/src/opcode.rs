@@ -231,6 +231,27 @@ mod released_tables {
         assert_eq!(opcode(&format, "JmpBuiltinIsNotLong"), Some(219));
     }
 
+    // Hermes `static_h` at 64d47e223980. No release emits HBC 100 yet, and the
+    // branch has since changed `IteratorClose` and added builtins without
+    // raising the number, so this pins the build the table was made from.
+    #[test]
+    fn v100_matches_the_build_it_was_made_from() {
+        let format = BytecodeFormat::for_version(100).unwrap();
+        assert_eq!(format.definitions.len(), 221);
+        let operands = |name: &str| {
+            let index = opcode(&format, name).unwrap() as usize;
+            format.definitions[index].operand_types.len()
+        };
+        assert!(opcode(&format, "Imul").is_some());
+        assert_eq!(operands("NewObjectWithParent"), 3);
+        assert_eq!(operands("NewFastArray"), 3);
+        assert_eq!(operands("CreateThisForNew"), 4);
+        assert_eq!(operands("IteratorClose"), 2);
+        let names = builtins_for_version(100);
+        assert_eq!(names.len(), 85);
+        assert_eq!(names[82], "HermesBuiltin.spawnAsync");
+    }
+
     // Builtins.def lists the two normal methods, Symbol and eval, first.
     #[test]
     fn builtins_are_numbered_like_builtins_def() {

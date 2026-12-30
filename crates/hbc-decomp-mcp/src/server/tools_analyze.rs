@@ -376,7 +376,7 @@ impl HermesService {
         })
     }
 
-    #[tool(description = "List supported Hermes bytecode versions (HBC 40 to 99).")]
+    #[tool(description = "List supported Hermes bytecode versions (HBC 40 to 100).")]
     fn list_versions(&self) -> Result<CallToolResult, McpError> {
         let versions = hbc_decomp::opcode::available_versions();
         let list = versions
@@ -385,7 +385,7 @@ impl HermesService {
             .collect::<Vec<_>>()
             .join(", ");
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-            "Supported Hermes bytecode versions: HBC 40-99.\nAvailable opcode tables: {list}"
+            "Supported Hermes bytecode versions: HBC 40-100.\nAvailable opcode tables: {list}"
         ))]))
     }
 

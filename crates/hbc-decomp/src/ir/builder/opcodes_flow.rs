@@ -103,9 +103,14 @@ pub fn handle_jmp_comparison(
 }
 
 // TypeOfIsTypes bitmask (HBC >=97 `TypeOfIs` / `JmpTypeOfIs`). The third operand
-// is not a string index, it is a set of type bits. `object` covers both Object
-// and Null because `typeof null === "object"`; every other type is a single bit.
-// Values reverse engineered from hermesc output.
+// is not a string index, it is a set of type bits, one per entry of Hermes'
+// TypeOfIsTypes. Object and Null are separate bits, although `typeof` calls both
+// "object", so only the two together are `typeof x === "object"`.
+const TYPEOF_UNDEFINED: u32 = 1;
+const TYPEOF_OBJECT: u32 = 2;
+const TYPEOF_NULL: u32 = 256;
+const TYPEOF_ALL: u32 = 511;
+
 const TYPEOF_IS_MASKS: &[(u32, &str)] = &[
     (1, "undefined"),
     (2 | 256, "object"),
@@ -117,42 +122,56 @@ const TYPEOF_IS_MASKS: &[(u32, &str)] = &[
     (128, "function"),
 ];
 
-// Build the boolean condition a TypeOfIs / JmpTypeOfIs bitmask represents. One
-// type gives `typeof x === "t"`, the set of every type but one gives
+// Build the boolean condition a TypeOfIs / JmpTypeOfIs bitmask represents.
+// `undefined` with `null` is `x == null`, which is what HBC 100 emits for it.
+// One type gives `typeof x === "t"`, the set of every type but one gives
 // `typeof x !== "t"`, and anything else becomes a disjunction of the matched
 // types. Falls back to a raw marker for an unrecognised mask.
 pub fn typeof_is_condition(src: Expression, mask: u32) -> Expression {
     use crate::ir::{BinaryOp, Constant, Expression as E, UnaryOp, Value};
     let type_of = |s: Expression| E::unary(UnaryOp::TypeOf, s);
     let str_val = |t: &str| E::Value(Value::Constant(Constant::String(t.to_string())));
+    let null = || E::Value(Value::Constant(Constant::Null));
 
+    if mask == TYPEOF_UNDEFINED | TYPEOF_NULL {
+        return E::binary(BinaryOp::Eq, src, null());
+    }
+    if mask == TYPEOF_ALL & !(TYPEOF_UNDEFINED | TYPEOF_NULL) {
+        return E::binary(BinaryOp::Neq, src, null());
+    }
     if let Some((_, t)) = TYPEOF_IS_MASKS.iter().find(|(m, _)| *m == mask) {
         return E::binary(BinaryOp::StrictEq, type_of(src), str_val(t));
     }
-    let universe = TYPEOF_IS_MASKS.iter().fold(0u32, |a, (m, _)| a | m);
-    let complement = universe & !mask;
+    let complement = TYPEOF_ALL & !mask;
     if let Some((_, t)) = TYPEOF_IS_MASKS.iter().find(|(m, _)| *m == complement) {
         return E::binary(BinaryOp::StrictNeq, type_of(src), str_val(t));
     }
-    let matched: Vec<&str> = TYPEOF_IS_MASKS
+
+    let mut terms: Vec<Expression> = TYPEOF_IS_MASKS
         .iter()
         .filter(|(m, _)| mask & m == *m)
-        .map(|(_, t)| *t)
+        .map(|(_, t)| E::binary(BinaryOp::StrictEq, type_of(src.clone()), str_val(t)))
         .collect();
-    let mut it = matched.into_iter();
-    let Some(first) = it.next() else {
-        return E::binary(
-            BinaryOp::StrictEq,
-            type_of(src),
-            str_val(&format!("type{mask}")),
-        );
-    };
-    let mut cond = E::binary(BinaryOp::StrictEq, type_of(src.clone()), str_val(first));
-    for t in it {
-        let next = E::binary(BinaryOp::StrictEq, type_of(src.clone()), str_val(t));
-        cond = E::binary(BinaryOp::LogicalOr, cond, next);
+    // Only one of the two "object" bits: say which.
+    match mask & (TYPEOF_OBJECT | TYPEOF_NULL) {
+        TYPEOF_NULL => terms.push(E::binary(BinaryOp::StrictEq, src.clone(), null())),
+        TYPEOF_OBJECT => terms.push(E::binary(
+            BinaryOp::LogicalAnd,
+            E::binary(BinaryOp::StrictEq, type_of(src.clone()), str_val("object")),
+            E::binary(BinaryOp::StrictNeq, src.clone(), null()),
+        )),
+        _ => {}
     }
-    cond
+    terms
+        .into_iter()
+        .reduce(|a, b| E::binary(BinaryOp::LogicalOr, a, b))
+        .unwrap_or_else(|| {
+            E::binary(
+                BinaryOp::StrictEq,
+                type_of(src),
+                str_val(&format!("type{mask}")),
+            )
+        })
 }
 
 // Handle JmpTypeOfIs opcode: branch when `typeof(reg)` is in the type bitmask.
@@ -349,4 +368,34 @@ pub(super) fn get_jump_target(inst: &Instruction, format: &BytecodeFormat) -> Op
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BinaryOp, Binding, Constant, Value};
+
+    fn x() -> Expression {
+        Expression::Value(Value::Binding(Binding::Register(1)))
+    }
+
+    #[test]
+    fn undefined_or_null_is_a_loose_null_check() {
+        let null = || Expression::Value(Value::Constant(Constant::Null));
+        for (mask, op) in [(257, BinaryOp::Eq), (254, BinaryOp::Neq)] {
+            assert_eq!(
+                typeof_is_condition(x(), mask),
+                Expression::binary(op, x(), null())
+            );
+        }
+    }
+
+    // Object without Null is not `typeof x === "object"`, which null passes too.
+    #[test]
+    fn object_and_null_are_separate_bits() {
+        let shown = |mask| format!("{:?}", typeof_is_condition(x(), mask));
+        assert!(shown(2).contains("LogicalAnd"));
+        assert!(shown(256).contains("Null") && !shown(256).contains("TypeOf"));
+        assert!(!shown(258).contains("Null"));
+    }
 }

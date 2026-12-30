@@ -4,7 +4,7 @@
 //! `Err` or a best-effort `BytecodeFile`. This harness mutates real bundles in
 //! many ways and asserts `BytecodeFile::parse_auto` never panics:
 //!   - truncation at every length,
-//!   - version-byte sweep 40..=99 (exercises all version-gated header paths),
+//!   - version-byte sweep 40..=100 (exercises all version-gated header paths),
 //!   - header field zero/max,
 //!   - single-byte increments across the header+table region,
 //!   - pseudo-random multi-byte flips.
@@ -111,7 +111,7 @@ fn fuzz_base(path: &str, f: &mut Findings) {
         f.record("truncate", &base[..len.min(n)]);
     }
 
-    // 2) Version-byte sweep 40..=99 on a full-length copy.
+    // 2) Version-byte sweep 40..=100 on a full-length copy.
     for v in 40u32..=99 {
         let mut m = base.clone();
         if m.len() >= 12 {
