@@ -4,6 +4,7 @@
 
 use crate::error::{Error, Result};
 use crate::file::{BytecodeFile, Instruction};
+use crate::opcode::builtins_for_version;
 use crate::opcode::{BytecodeFormat, InstructionDef, OperandType};
 use crate::write::patch::body::{Body, Slot};
 
@@ -28,6 +29,87 @@ fn names_a_function(name: &str, operand: usize, count: usize) -> bool {
     let creates = name.starts_with("Create")
         && (name.contains("Closure") || name.starts_with("CreateGenerator"));
     creates && operand + 1 == count
+}
+
+// What an instruction takes from the bundle's tables: a builtin, a BigInt, a
+// regular expression, or the values of a literal in a buffer. The VM does not
+// check these, so a number that names nothing has to be refused here.
+fn check_references(
+    file: &BytecodeFile,
+    name: &str,
+    operand: &dyn Fn(usize) -> Option<u32>,
+) -> std::result::Result<(), String> {
+    let missing = |kind: &str, number: u32, count: usize| {
+        Err(format!(
+            "{name}: there is no {kind} {number}; the bundle has {count}"
+        ))
+    };
+    let builtin = name.starts_with("CallBuiltin")
+        || name.starts_with("JmpBuiltinIs")
+        || name == "GetBuiltinClosure";
+    if builtin {
+        let count = builtins_for_version(file.header.version).len();
+        if let Some(number) = operand(1).filter(|&n| count > 0 && n as usize >= count) {
+            return Err(format!(
+                "{name}: there is no builtin {number}; this bytecode version has {count}"
+            ));
+        }
+    }
+    if name.starts_with("LoadConstBigInt") {
+        let count = file.big_int_table.len();
+        if let Some(number) = operand(1).filter(|&n| n as usize >= count) {
+            return missing("BigInt", number, count);
+        }
+    }
+    if name == "CreateRegExp" {
+        let count = file.reg_exp_table.len();
+        if let Some(number) = operand(3).filter(|&n| n as usize >= count) {
+            return missing("regular expression", number, count);
+        }
+    }
+
+    let unreadable = |what: &str, offset: u32, count: u32| {
+        Err(format!(
+            "{name}: the {what} buffer does not hold {count} values at offset {offset}"
+        ))
+    };
+    let holds = |read: Result<Vec<_>>, count: u32| read.is_ok_and(|v| v.len() == count as usize);
+    if name.starts_with("NewArrayWithBuffer") {
+        if let (Some(count), Some(offset)) = (operand(2), operand(3)) {
+            if !holds(file.read_array_buffer_series(offset, count), count) {
+                return unreadable("array", offset, count);
+            }
+        }
+        return Ok(());
+    }
+    if !name.contains("ObjectWithBuffer") {
+        return Ok(());
+    }
+    // With a parent or a type the shape comes one operand later; up to
+    // bytecode 96 there is no shape table and the offsets are in the line.
+    let parent = name.ends_with("AndParent") || name.starts_with("NewTyped");
+    let (keys, values, count) = if file.obj_shape_table.is_empty() && !parent {
+        let (Some(count), Some(keys), Some(values)) = (operand(2), operand(3), operand(4)) else {
+            return Ok(());
+        };
+        (keys, values, count)
+    } else {
+        let at = if parent { 2 } else { 1 };
+        let (Some(id), Some(values)) = (operand(at), operand(at + 1)) else {
+            return Ok(());
+        };
+        let Some(shape) = file.shape_at(id) else {
+            return missing("object shape", id, file.obj_shape_table.len());
+        };
+        (shape.key_buffer_offset, values, shape.num_props)
+    };
+    if !holds(file.read_key_buffer_series(keys, count), count) {
+        return unreadable("object key", keys, count);
+    }
+    if !holds(file.read_value_buffer_series(values, count), count) {
+        return unreadable("object value", values, count);
+    }
+    Ok(())
 }
 
 pub(crate) fn check_operands(
@@ -60,6 +142,22 @@ pub(crate) fn check_operands(
 
     for line in &body.lines {
         let def = &format.definitions[line.opcode as usize];
+        let operand = |n: usize| match line.operands.get(n) {
+            Some(Slot::Value(value)) => value.as_u32(),
+            _ => None,
+        };
+        // As above: what the function already does is allowed.
+        let unchanged = original.iter().any(|insn| {
+            insn.opcode == line.opcode
+                && (1..insn.operands.len()).all(|n| {
+                    matches!(def.operand_types[n], OperandType::Reg8 | OperandType::Reg32)
+                        || matches!(line.operands.get(n), Some(Slot::Target(_)))
+                        || insn.operands[n].value.as_u32() == operand(n)
+                })
+        });
+        if !unchanged {
+            check_references(file, &def.name, &operand).map_err(Error::Write)?;
+        }
         for (n, (slot, ty)) in line.operands.iter().zip(&def.operand_types).enumerate() {
             let Slot::Value(value) = slot else { continue };
             let Some(number) = value.as_u32() else {

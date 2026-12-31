@@ -203,3 +203,31 @@ fn a_number_that_does_not_fit_is_refused() {
         assert!(error.contains("takes 0 to 255, not 300"), "{error}");
     }
 }
+
+#[test]
+fn a_reference_to_nothing_is_refused() {
+    for version in VERSIONS {
+        let mut bundle = Bundle::open(version);
+        let id = bundle.id("isMember");
+        let listing = bundle.listing("isMember");
+        for (line, expected) in [
+            ("CallBuiltin r0, 250, 1", "there is no builtin 250"),
+            ("GetBuiltinClosure r0, 250", "there is no builtin 250"),
+            ("LoadConstBigInt r0, 500", "there is no BigInt 500"),
+            (
+                "CreateRegExp r0, 0, 0, 500",
+                "there is no regular expression 500",
+            ),
+            (
+                "NewArrayWithBuffer r0, 4, 4, 60000",
+                "array buffer does not hold 4 values at offset 60000",
+            ),
+        ] {
+            let edited = format!("{line}\n{listing}");
+            let error = assemble_function_hasm(&mut bundle.file, &bundle.format, id, &edited)
+                .expect_err(line)
+                .to_string();
+            assert!(error.contains(expected), "v{version} {line}: {error}");
+        }
+    }
+}
