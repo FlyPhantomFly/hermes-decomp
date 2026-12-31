@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::file::{BytecodeFile, Instruction};
 use crate::opcode::{BytecodeFormat, Operand, OperandType, OperandValue};
 use crate::util::escape_js_string;
+use crate::write::patch::body::{operand_size, Body, Layout, Line, Slot};
 
 use super::{HasmFunction, HasmModule};
 
@@ -24,6 +25,51 @@ pub fn parse_hasm_function(
     format: &BytecodeFormat,
     string_lookup: &HashMap<String, u32>,
 ) -> Result<Vec<Instruction>> {
+    let body = parse_hasm_body(text, format, string_lookup)?;
+    let layout = Layout::of(&body, format)?;
+    let mut out = Vec::with_capacity(body.lines.len());
+    for (line, offset) in body.lines.iter().zip(&layout.offsets) {
+        let def = &format.definitions[line.opcode as usize];
+        let mut operands = Vec::with_capacity(def.operand_types.len());
+        for (slot, ty) in line.operands.iter().zip(&def.operand_types) {
+            let value = match slot {
+                Slot::Value(value) => *value,
+                Slot::Target(mark) => {
+                    let rel = layout.jump_target(*mark)? as i64 - *offset as i64;
+                    if *ty == OperandType::Addr8 {
+                        OperandValue::I8(
+                            i8::try_from(rel)
+                                .map_err(|_| Error::Write(format!("Addr8 out of range: {rel}")))?,
+                        )
+                    } else {
+                        OperandValue::I32(rel as i32)
+                    }
+                }
+            };
+            operands.push(Operand { ty: *ty, value });
+        }
+        let length = 1 + def
+            .operand_types
+            .iter()
+            .map(|t| operand_size(*t))
+            .sum::<u32>();
+        out.push(Instruction {
+            offset: *offset,
+            opcode: line.opcode,
+            operands,
+            length,
+        });
+    }
+    Ok(out)
+}
+
+// The same text as lines that still know their offsets and labels, for a
+// rewrite that moves jumps and tables with them.
+pub fn parse_hasm_body(
+    text: &str,
+    format: &BytecodeFormat,
+    string_lookup: &HashMap<String, u32>,
+) -> Result<Body> {
     // Opcode name → opcode byte (first definition wins; names are unique per version).
     let mut name_to_op: HashMap<String, u8> = HashMap::new();
     for def in &format.definitions {
@@ -32,14 +78,8 @@ pub fn parse_hasm_function(
         }
     }
 
-    // Pass 1: collect labels and raw lines (mnemonic + operand tokens).
-    struct RawLine {
-        label_here: Option<String>,
-        mnemonic: Option<String>,
-        ops: Vec<String>,
-    }
-    let mut raw_lines: Vec<RawLine> = Vec::new();
-    let mut pending_label: Option<String> = None;
+    let mut body = Body::default();
+    let mut labels: Vec<u32> = Vec::new();
 
     for line in text.lines() {
         let line = strip_comment(line).trim();
@@ -51,16 +91,19 @@ pub fn parse_hasm_function(
             continue;
         }
         // Label-only line: L123:
-        if let Some(lab) = line.strip_suffix(':') {
-            if lab.starts_with('L') && lab[1..].chars().all(|c| c.is_ascii_digit()) {
-                pending_label = Some(lab.to_string());
-                continue;
-            }
+        if let Some(mark) = line.strip_suffix(':').and_then(label_number) {
+            labels.push(mark);
+            continue;
         }
 
         let mut rest = line;
+        let mut origin = None;
         // Optional hex offset prefix "0000  " or "0x0000 "
         if let Some(after) = strip_offset_prefix(rest, &name_to_op) {
+            origin = rest.split_whitespace().next().and_then(|token| {
+                let token = token.trim_start_matches("0x").trim_start_matches("0X");
+                u32::from_str_radix(token, 16).ok()
+            });
             rest = after;
         }
 
@@ -69,61 +112,62 @@ pub fn parse_hasm_function(
             continue;
         }
         let mnemonic = parts.remove(0);
-        raw_lines.push(RawLine {
-            label_here: pending_label.take(),
-            mnemonic: Some(mnemonic),
-            ops: parts,
-        });
-    }
-
-    // Pass 2: compute instruction sizes and label → offset map.
-    let mut label_offsets: HashMap<String, u32> = HashMap::new();
-    let mut offset = 0u32;
-    let mut sized2: Vec<(u32, u8, Vec<String>, Vec<OperandType>)> = Vec::new();
-
-    for raw in &raw_lines {
-        if let Some(lab) = &raw.label_here {
-            label_offsets.insert(lab.clone(), offset);
-        }
-        let mnem = raw.mnemonic.as_ref().unwrap();
         let op = *name_to_op
-            .get(mnem)
-            .ok_or_else(|| Error::Write(format!("unknown mnemonic: {mnem}")))?;
+            .get(&mnemonic)
+            .ok_or_else(|| Error::Write(format!("unknown mnemonic: {mnemonic}")))?;
         let def = &format.definitions[op as usize];
-        if raw.ops.len() != def.operand_types.len() {
+        if parts.len() != def.operand_types.len() {
             return Err(Error::Write(format!(
-                "{mnem}: expected {} operands, got {} ({:?})",
+                "{mnemonic}: expected {} operands, got {} ({:?})",
                 def.operand_types.len(),
-                raw.ops.len(),
-                raw.ops
+                parts.len(),
+                parts
             )));
         }
-        let len = 1 + def
-            .operand_types
-            .iter()
-            .map(|t| operand_size(*t))
-            .sum::<usize>() as u32;
-        sized2.push((offset, op, raw.ops.clone(), def.operand_types.clone()));
-        offset = offset.wrapping_add(len);
-    }
-
-    // Pass 3: build Instructions with resolved jumps/strings.
-    let mut out = Vec::with_capacity(sized2.len());
-    for (off, opcode, ops, types) in sized2 {
-        let mut operands = Vec::with_capacity(types.len());
-        for (tok, ty) in ops.iter().zip(types.iter()) {
-            let value = parse_operand_token(tok, *ty, off, &label_offsets, string_lookup)?;
-            operands.push(Operand { ty: *ty, value });
+        let mut operands = Vec::with_capacity(parts.len());
+        for (token, ty) in parts.iter().zip(&def.operand_types) {
+            let slot = parse_operand_token(token, *ty, string_lookup).map_err(|e| {
+                let message = match e {
+                    Error::Write(message) => message,
+                    other => other.to_string(),
+                };
+                let longer = longer_form(&mnemonic, &name_to_op)
+                    .filter(|_| message.contains("takes") && !message.contains("register"))
+                    .map(|name| format!(" ({name} takes more)"))
+                    .unwrap_or_default();
+                Error::Write(format!("{mnemonic}: {message}{longer}"))
+            })?;
+            operands.push(slot);
         }
-        let length = 1 + types.iter().map(|t| operand_size(*t)).sum::<usize>() as u32;
-        out.push(Instruction {
-            offset: off,
-            opcode,
+        body.lines.push(Line {
+            opcode: op,
             operands,
-            length,
+            origin,
+            labels: std::mem::take(&mut labels),
         });
     }
-    Ok(out)
+    body.end_labels = labels;
+    Ok(body)
+}
+
+fn label_number(text: &str) -> Option<u32> {
+    let digits = text.strip_prefix('L')?;
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+// The instruction with room for a larger operand, when there is one.
+pub(crate) fn longer_form(name: &str, known: &HashMap<String, u8>) -> Option<String> {
+    let mut forms = vec![format!("{name}Long"), format!("{name}LongIndex")];
+    if let Some(short) = name.strip_suffix("Short") {
+        forms.insert(0, short.to_string());
+    }
+    if name == "LoadConstUInt8" {
+        forms.insert(0, "LoadConstInt".to_string());
+    }
+    forms.into_iter().find(|form| known.contains_key(form))
 }
 
 // Parse multi-function disasm text (best-effort). Functions start with
@@ -217,40 +261,31 @@ pub fn parse_hasm_with_context(
     format: &BytecodeFormat,
     file: &BytecodeFile,
 ) -> Result<Vec<Instruction>> {
+    parse_hasm_function(text, format, &string_ids(file))
+}
+
+pub(crate) fn string_ids(file: &BytecodeFile) -> HashMap<String, u32> {
     let mut lookup = HashMap::new();
     for (i, s) in file.strings.iter().enumerate() {
         lookup.entry(s.value.clone()).or_insert(i as u32);
     }
-    parse_hasm_function(text, format, &lookup)
-}
-
-fn operand_size(ty: OperandType) -> usize {
-    match ty {
-        OperandType::Reg8 | OperandType::UInt8 | OperandType::UInt8S | OperandType::Addr8 => 1,
-        OperandType::UInt16 | OperandType::UInt16S => 2,
-        OperandType::Reg32
-        | OperandType::UInt32
-        | OperandType::UInt32S
-        | OperandType::Addr32
-        | OperandType::Imm32 => 4,
-        OperandType::Double => 8,
-    }
+    lookup
 }
 
 fn strip_comment(line: &str) -> &str {
-    // Only strip `//` comments outside of quotes (simple scan).
+    // Only strip `//` comments outside of quotes.
     let mut in_str = false;
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        let c = bytes[i];
-        if c == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && in_str {
+            escaped = true;
+        } else if c == '"' {
             in_str = !in_str;
-        }
-        if !in_str && c == b'/' && bytes[i + 1] == b'/' {
+        } else if !in_str && line[i..].starts_with("//") {
             return &line[..i];
         }
-        i += 1;
     }
     line
 }
@@ -314,7 +349,13 @@ fn split_mnemonic_operands(line: &str) -> Vec<String> {
         chars.next();
     }
     // Remaining: comma-separated operands
+    let mut escaped = false;
     for c in chars {
+        if in_str && (escaped || c == '\\') {
+            escaped = !escaped;
+            cur.push(c);
+            continue;
+        }
         if c == '"' {
             in_str = !in_str;
             cur.push(c);
@@ -333,15 +374,9 @@ fn split_mnemonic_operands(line: &str) -> Vec<String> {
     parts
 }
 
-fn parse_operand_token(
-    tok: &str,
-    ty: OperandType,
-    insn_offset: u32,
-    labels: &HashMap<String, u32>,
-    strings: &HashMap<String, u32>,
-) -> Result<OperandValue> {
+fn parse_operand_token(tok: &str, ty: OperandType, strings: &HashMap<String, u32>) -> Result<Slot> {
     let tok = tok.trim();
-    match ty {
+    let value = match ty {
         OperandType::Reg8 | OperandType::Reg32 => {
             let n = tok
                 .strip_prefix('r')
@@ -351,34 +386,17 @@ fn parse_operand_token(
                 .parse()
                 .map_err(|_| Error::Write(format!("bad register {tok}")))?;
             if matches!(ty, OperandType::Reg8) {
-                Ok(OperandValue::U8(v as u8))
+                OperandValue::U8(u8::try_from(v).map_err(|_| {
+                    Error::Write(format!("that register takes r0 to r255, not {tok}"))
+                })?)
             } else {
-                Ok(OperandValue::U32(v))
+                OperandValue::U32(v)
             }
         }
         OperandType::Addr8 | OperandType::Addr32 => {
-            let target = if let Some(lab) = tok.strip_prefix('L') {
-                if let Ok(abs) = lab.parse::<u32>() {
-                    abs
-                } else {
-                    *labels
-                        .get(tok)
-                        .ok_or_else(|| Error::Write(format!("unknown label {tok}")))?
-                }
-            } else if let Some(&abs) = labels.get(tok) {
-                abs
-            } else {
-                return Err(Error::Write(format!("bad address operand {tok}")));
-            };
-            let rel = target as i32 - insn_offset as i32;
-            if matches!(ty, OperandType::Addr8) {
-                if rel < i8::MIN as i32 || rel > i8::MAX as i32 {
-                    return Err(Error::Write(format!("Addr8 out of range: {rel}")));
-                }
-                Ok(OperandValue::I8(rel as i8))
-            } else {
-                Ok(OperandValue::I32(rel))
-            }
+            let mark = label_number(tok)
+                .ok_or_else(|| Error::Write(format!("bad address operand {tok}")))?;
+            return Ok(Slot::Target(mark));
         }
         OperandType::UInt8S | OperandType::UInt16S | OperandType::UInt32S => {
             // String literal or numeric id
@@ -390,70 +408,107 @@ fn parse_operand_token(
                         escape_js_string(&unquoted)
                     ))
                 })?;
-                return match ty {
-                    OperandType::UInt8S => Ok(OperandValue::U8(id as u8)),
-                    OperandType::UInt16S => Ok(OperandValue::U16(id as u16)),
-                    _ => Ok(OperandValue::U32(id)),
-                };
+                unsigned(id.into(), ty).map_err(|_| {
+                    Error::Write(format!(
+                        "that operand takes strings 0 to {}, and {} is string {id}",
+                        limit(ty),
+                        escape_js_string(&unquoted)
+                    ))
+                })?
+            } else {
+                parse_uint(tok, ty)?
             }
-            parse_uint(tok, ty)
         }
-        OperandType::UInt8 | OperandType::UInt16 | OperandType::UInt32 => parse_uint(tok, ty),
-        OperandType::Imm32 => {
-            let v: i32 = tok
-                .parse()
-                .map_err(|_| Error::Write(format!("bad imm {tok}")))?;
-            Ok(OperandValue::I32(v))
-        }
-        OperandType::Double => {
-            let v: f64 = tok
-                .parse()
-                .map_err(|_| Error::Write(format!("bad double {tok}")))?;
-            Ok(OperandValue::F64(v))
-        }
+        OperandType::UInt8 | OperandType::UInt16 | OperandType::UInt32 => parse_uint(tok, ty)?,
+        OperandType::Imm32 => OperandValue::I32(tok.parse().map_err(|_| {
+            Error::Write(format!(
+                "that operand takes a whole number from {} to {}, not {tok}",
+                i32::MIN,
+                i32::MAX
+            ))
+        })?),
+        OperandType::Double => OperandValue::F64(
+            tok.parse()
+                .map_err(|_| Error::Write(format!("bad double {tok}")))?,
+        ),
+    };
+    Ok(Slot::Value(value))
+}
+
+fn limit(ty: OperandType) -> u32 {
+    match ty {
+        OperandType::UInt8 | OperandType::UInt8S => u8::MAX.into(),
+        OperandType::UInt16 | OperandType::UInt16S => u16::MAX.into(),
+        _ => u32::MAX,
     }
 }
 
-fn parse_uint(tok: &str, ty: OperandType) -> Result<OperandValue> {
-    let v: u32 = if let Some(h) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
-        u32::from_str_radix(h, 16).map_err(|_| Error::Write(format!("bad hex {tok}")))?
-    } else {
-        tok.parse()
-            .map_err(|_| Error::Write(format!("bad uint {tok}")))?
-    };
+fn unsigned(value: u64, ty: OperandType) -> Result<OperandValue> {
+    if value > u64::from(limit(ty)) {
+        return Err(Error::Write(format!(
+            "that operand takes 0 to {}, not {value}",
+            limit(ty)
+        )));
+    }
     Ok(match ty {
-        OperandType::UInt8 | OperandType::UInt8S => OperandValue::U8(v as u8),
-        OperandType::UInt16 | OperandType::UInt16S => OperandValue::U16(v as u16),
-        _ => OperandValue::U32(v),
+        OperandType::UInt8 | OperandType::UInt8S => OperandValue::U8(value as u8),
+        OperandType::UInt16 | OperandType::UInt16S => OperandValue::U16(value as u16),
+        _ => OperandValue::U32(value as u32),
     })
 }
 
+fn parse_uint(tok: &str, ty: OperandType) -> Result<OperandValue> {
+    let value = match tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => tok.parse().ok(),
+    }
+    .ok_or_else(|| Error::Write(format!("that operand takes 0 to {}, not {tok}", limit(ty))))?;
+    unsigned(value, ty)
+}
+
+// The inverse of `escape_js_string`, which writes the listing.
 fn unquote(tok: &str) -> Result<String> {
     let t = tok.trim();
-    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        // Minimal unescape
-        let inner = &t[1..t.len() - 1];
-        let mut out = String::new();
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('\\') => out.push('\\'),
-                    Some('"') => out.push('"'),
-                    Some(o) => out.push(o),
-                    None => break,
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        Ok(out)
-    } else {
-        Err(Error::Write(format!("expected quoted string, got {tok}")))
+    if t.len() < 2 || !t.starts_with('"') || !t.ends_with('"') {
+        return Err(Error::Write(format!("expected quoted string, got {tok}")));
     }
+    let bad = || Error::Write(format!("bad escape in {t}"));
+    let mut units: Vec<u16> = Vec::new();
+    let mut chars = t[1..t.len() - 1].chars();
+    let mut buffer = [0u16; 2];
+    let mut push = |units: &mut Vec<u16>, c: char| {
+        units.extend_from_slice(c.encode_utf16(&mut buffer));
+    };
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            push(&mut units, c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => push(&mut units, '\n'),
+            Some('t') => push(&mut units, '\t'),
+            Some('r') => push(&mut units, '\r'),
+            Some('0') => push(&mut units, '\0'),
+            Some('u') => {
+                let mut rest = chars.clone();
+                let digits: String = if rest.next() == Some('{') {
+                    chars.next();
+                    chars.by_ref().take_while(|c| *c != '}').collect()
+                } else {
+                    chars.by_ref().take(4).collect()
+                };
+                let code = u32::from_str_radix(&digits, 16).map_err(|_| bad())?;
+                match u16::try_from(code) {
+                    // A half of a surrogate pair is a code unit of its own.
+                    Ok(unit) => units.push(unit),
+                    Err(_) => push(&mut units, char::from_u32(code).ok_or_else(bad)?),
+                }
+            }
+            Some(other) => push(&mut units, other),
+            None => break,
+        }
+    }
+    Ok(String::from_utf16_lossy(&units))
 }
 
 #[cfg(test)]
@@ -582,5 +637,41 @@ Dec r0, r1
 Ret r0
 ";
         assert_eq!(parse(text), vec!["Add", "Dec", "Ret"]);
+    }
+}
+
+#[cfg(test)]
+mod quoting_tests {
+    use super::{split_mnemonic_operands, strip_comment, unquote};
+    use crate::util::escape_js_string;
+
+    #[test]
+    fn every_listed_string_reads_back() {
+        for text in [
+            "plain",
+            "",
+            "a \"quoted\" word, and a comma",
+            "back\\slash",
+            "ends in a backslash\\",
+            "// not a comment",
+            "line\nbreak\ttab\rreturn",
+            "nul\0and bell\u{7}",
+            "kesäkuu ✓ 漢字",
+            "emoji \u{1F600}",
+        ] {
+            let listed = escape_js_string(text);
+            assert_eq!(unquote(&listed).unwrap(), text, "{listed}");
+            let line = format!("LoadConstString r1, {listed}");
+            assert_eq!(strip_comment(&line), line);
+            assert_eq!(
+                split_mnemonic_operands(&line),
+                vec!["LoadConstString".to_string(), "r1".to_string(), listed]
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_after_a_string_is_still_removed() {
+        assert_eq!(strip_comment(r#"Ret "a\\" // why"#), r#"Ret "a\\" "#);
     }
 }

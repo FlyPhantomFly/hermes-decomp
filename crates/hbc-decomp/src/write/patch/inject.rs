@@ -2,15 +2,14 @@
 // print(<function name>) prologue for entry logging.
 
 use crate::error::{Error, Result};
-use crate::file::{BytecodeFile, Instruction};
+use crate::file::BytecodeFile;
 use crate::format::FunctionHeader;
 use crate::opcode::BytecodeFormat;
 
-use crate::write::encode::encode_function_body;
 use crate::write::header_write::read_modern_large_pointer;
 use crate::write::serialize::section_offset;
 
-use super::functions::patch_function_body;
+use super::body::{rewrite_function, Body, Line, Slot};
 use super::PatchOptions;
 
 // Reserve room for the injected `print(name)` call: r0..r3 plus the outgoing call
@@ -91,7 +90,7 @@ fn build_log_entry(
     file: &mut BytecodeFile,
     format: &BytecodeFormat,
     function_id: u32,
-    body: &mut Vec<Instruction>,
+    body: &mut Body,
 ) -> Result<()> {
     use crate::opcode::{Operand, OperandType, OperandValue};
 
@@ -173,15 +172,15 @@ fn build_log_entry(
         ty: OperandType::UInt16,
         value: OperandValue::U16(v),
     };
-    let mk = |opcode: u8, operands: Vec<Operand>| Instruction {
-        offset: 0,
+    let mk = |opcode: u8, operands: Vec<Operand>| Line {
         opcode,
-        operands,
-        length: 0,
+        operands: operands.into_iter().map(|o| Slot::Value(o.value)).collect(),
+        origin: None,
+        labels: Vec::new(),
     };
 
     // r0=global, r1=print fn, r2=this(undefined), r3=message
-    let mut seq = vec![
+    let seq = vec![
         mk(op_ggo, vec![reg(0)]),
         mk(
             op_try,
@@ -192,20 +191,7 @@ fn build_log_entry(
         mk(op_call2, vec![reg(0), reg(1), reg(2), reg(3)]),
     ];
 
-    // Keep the injected size a multiple of 4 so downstream functions shift by a
-    // 4-aligned delta and their SwitchImm jump tables stay aligned. Pad with the
-    // 1-byte AsyncBreakCheck (a runtime no-op) when available.
-    if let Some(op_abc) = opc("AsyncBreakCheck") {
-        let injected_len = encode_function_body(format, &seq)?.len();
-        let pad = (4 - injected_len % 4) % 4;
-        for _ in 0..pad {
-            seq.push(mk(op_abc, vec![]));
-        }
-    }
-
-    for (i, ins) in seq.into_iter().enumerate() {
-        body.insert(i, ins);
-    }
+    body.lines.splice(0..0, seq);
     Ok(())
 }
 
@@ -220,7 +206,8 @@ pub fn inject_stub(
     kind: InjectStubKind,
     options: &PatchOptions,
 ) -> Result<Vec<u8>> {
-    let mut body = file.decode_function_instructions(format, function_id)?;
+    let original = file.decode_function_instructions(format, function_id)?;
+    let mut body = Body::from_instructions(&original);
     match kind {
         InjectStubKind::NopPad => {
             // Find AsyncBreakCheck opcode by name if present; else no-op success with identity.
@@ -231,7 +218,7 @@ pub fn inject_stub(
                 .map(|d| d.opcode)
             {
                 // Insert before final Ret if present
-                let insert_at = body
+                let insert_at = original
                     .iter()
                     .rposition(|i| {
                         format
@@ -240,14 +227,14 @@ pub fn inject_stub(
                             .map(|d| d.name == "Ret")
                             .unwrap_or(false)
                     })
-                    .unwrap_or(body.len());
-                body.insert(
+                    .unwrap_or(original.len());
+                body.lines.insert(
                     insert_at,
-                    Instruction {
-                        offset: 0,
+                    Line {
                         opcode: op,
                         operands: vec![],
-                        length: 1,
+                        origin: None,
+                        labels: Vec::new(),
                     },
                 );
             }
@@ -256,8 +243,8 @@ pub fn inject_stub(
             build_log_entry(file, format, function_id, &mut body)?;
         }
     }
-    // Recompute offsets in the instruction list for encode (encode ignores insn.offset).
-    patch_function_body(file, format, function_id, &body, options)
+    let _ = options;
+    rewrite_function(file, format, function_id, &body)
 }
 
 #[cfg(test)]

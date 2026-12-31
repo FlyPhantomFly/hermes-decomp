@@ -150,7 +150,7 @@ pub fn find_block_starts_with_handlers(
     }
 
     // Add exception handler targets as block starts
-    for handler in exception_handlers {
+    for handler in exception_handlers.iter().filter(|h| h.start < h.end) {
         targets.insert(handler.target);
         // Also mark try region start and end as block boundaries
         targets.insert(handler.start);

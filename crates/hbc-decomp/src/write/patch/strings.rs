@@ -3,7 +3,9 @@
 
 use crate::error::{Error, Result};
 use crate::file::BytecodeFile;
+use crate::format::FunctionHeader;
 use crate::opcode::BytecodeFormat;
+use crate::write::header_write as hw;
 
 use crate::write::serialize::{finalize_raw_image, section_offset};
 
@@ -380,18 +382,23 @@ fn patch_string_resize(file: &mut BytecodeFile, id: u32, new_value: &str) -> Res
         let overflowed = rebuilt[slot + flag_byte] & crate::format::FLAG_OVERFLOWED != 0;
         if overflowed {
             relocate_overflowed_header(&mut rebuilt, slot, modern, delta)?;
+            continue;
+        }
+        // A function moved past 32 MB no longer fits its small header.
+        let header = shifted_header(&file.function_headers[i], delta)?;
+        let info = match &header {
+            FunctionHeader::Legacy(h) => h.info_offset as usize,
+            FunctionHeader::Modern(_) => 0,
+        };
+        let size = header.bytecode_size_in_bytes() as usize;
+        if !hw::fits_small_header(modern, header.offset() as usize, size, info) {
+            hw::make_header_large(&mut rebuilt, slot, &header, file.header.version)?;
         } else if modern {
-            crate::write::header_write::shift_modern_small_header_offset(
-                &mut rebuilt[slot..slot + 12],
-                delta,
-            )?;
+            hw::shift_modern_small_header_offset(&mut rebuilt[slot..slot + 12], delta)?;
         } else {
             // Legacy non-overflowed: shift the 25-bit body offset in place; the
             // 25-bit info_offset only moves if it is set (points past the region).
-            crate::write::header_write::shift_legacy_small_header_offsets(
-                &mut rebuilt[slot..slot + 16],
-                delta,
-            )?;
+            hw::shift_legacy_small_header_offsets(&mut rebuilt[slot..slot + 16], delta)?;
         }
     }
 
@@ -410,6 +417,25 @@ fn patch_string_resize(file: &mut BytecodeFile, id: u32, new_value: &str) -> Res
     Ok(out)
 }
 
+// A function's header as it reads once everything after the strings has moved.
+fn shifted_header(header: &FunctionHeader, delta: i64) -> Result<FunctionHeader> {
+    let moved = |at: u32| {
+        u32::try_from(i64::from(at) + delta)
+            .map_err(|_| Error::Write("a function moved outside the bundle".into()))
+    };
+    let mut header = header.clone();
+    match &mut header {
+        FunctionHeader::Legacy(h) => {
+            h.offset = moved(h.offset)?;
+            if h.info_offset != 0 {
+                h.info_offset = moved(h.info_offset)?;
+            }
+        }
+        FunctionHeader::Modern(h) => h.offset = moved(h.offset)?,
+    }
+    Ok(header)
+}
+
 // Relocate an overflowed function whose real fields live in an out-of-line large
 // header. Shifts the small header pointer, then the large header body offset (and
 // its info offset for legacy). All of these sit in the region that moved.
@@ -419,7 +445,6 @@ fn relocate_overflowed_header(
     modern: bool,
     delta: i64,
 ) -> Result<()> {
-    use crate::write::header_write as hw;
     let large_ptr = if modern {
         hw::read_modern_large_pointer(&rebuilt[slot..slot + 12])?
     } else {

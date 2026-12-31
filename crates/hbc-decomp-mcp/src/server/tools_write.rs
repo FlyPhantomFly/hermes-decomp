@@ -5,10 +5,9 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::{tool, tool_router, ErrorData as McpError};
 
 use hbc_decomp::{
-    create_minimal, emit_hasm_function, format_secrets_report, generate_frida_for_file,
-    inject_stub, parse_hasm_with_context, patch_function_body, patch_string_by_id,
-    patch_string_replace, scan_secrets, CreateOptions, FridaHookOptions, InjectStubKind,
-    PatchOptions,
+    assemble_function_hasm, create_minimal, emit_hasm_function, format_secrets_report,
+    generate_frida_for_file, inject_stub, patch_string_by_id, patch_string_replace, scan_secrets,
+    CreateOptions, FridaHookOptions, InjectStubKind, PatchOptions,
 };
 
 use super::params::*;
@@ -117,16 +116,9 @@ impl HermesService {
     ) -> Result<CallToolResult, McpError> {
         self.with_file(|loaded| {
             let mut file = loaded.file.clone();
-            let insns = parse_hasm_with_context(&params.hasm, &loaded.format, &file)
-                .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
-            let out = patch_function_body(
-                &mut file,
-                &loaded.format,
-                params.function_id,
-                &insns,
-                &PatchOptions::default(),
-            )
-            .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
+            let out =
+                assemble_function_hasm(&mut file, &loaded.format, params.function_id, &params.hasm)
+                    .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
             std::fs::write(&params.output_path, &out)
                 .map_err(|e| McpError::internal_error(format!("write: {e}"), None))?;
             Ok(CallToolResult::success(vec![ContentBlock::text(format!(

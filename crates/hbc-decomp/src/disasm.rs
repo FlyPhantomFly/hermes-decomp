@@ -6,6 +6,7 @@ use crate::error::Result;
 use crate::file::{BytecodeFile, Instruction};
 use crate::opcode::{BytecodeFormat, Operand, OperandType, OperandValue};
 use crate::util::escape_js_string;
+use crate::write::patch::body::table_marks;
 
 #[derive(Debug, Clone)]
 pub struct DisasmOptions {
@@ -33,20 +34,29 @@ pub fn disassemble_function(
     options: &DisasmOptions,
 ) -> Result<String> {
     let instructions = file.decode_function_instructions(format, function_id)?;
-    let label_offsets = collect_label_offsets(&instructions, format);
+    // Only places that something goes to: jumps, switch cases and try blocks.
+    let marks = table_marks(file, format, function_id, &instructions);
     let mut out = String::new();
 
+    let push_label = |out: &mut String, offset: u32| {
+        let label = format!("L{offset}:");
+        if options.enable_color {
+            out.push_str(&format!("{}\n", label.yellow().bold()));
+        } else {
+            out.push_str(&format!("{label}\n"));
+        }
+    };
     for insn in &instructions {
-        if options.show_labels && label_offsets.contains(&insn.offset) {
-            let label = format!("L{}:", insn.offset);
-            if options.enable_color {
-                out.push_str(&format!("{}\n", label.yellow().bold()));
-            } else {
-                out.push_str(&format!("{label}\n"));
-            }
+        if options.show_labels && marks.contains(&insn.offset) {
+            push_label(&mut out, insn.offset);
         }
         out.push_str(&format_instruction(insn, file, format, options));
         out.push('\n');
+    }
+    // A try block can reach to the end of the function.
+    let end = instructions.last().map_or(0, |i| i.offset + i.length);
+    if options.show_labels && marks.contains(&end) {
+        push_label(&mut out, end);
     }
 
     Ok(out)

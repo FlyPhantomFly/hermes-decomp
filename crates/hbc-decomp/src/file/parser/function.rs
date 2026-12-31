@@ -170,7 +170,7 @@ fn parse_large_header_legacy(
 ) -> Result<LegacyFunctionHeader> {
     let current = reader.position();
     reader.seek(offset)?;
-    let header = LegacyFunctionHeader {
+    let mut header = LegacyFunctionHeader {
         function_id,
         offset: reader.read_u32()?,
         param_count: reader.read_u32()?,
@@ -183,6 +183,11 @@ fn parse_large_header_legacy(
         highest_write_cache_index: reader.read_u8()? as u32,
         flags: reader.read_u8()?,
     };
+    // The FunctionInfo of an overflowed function follows its large header,
+    // 4-byte aligned. The `info_offset` stored in that header is the header's
+    // own position, so it is not where the exception table is.
+    let after = reader.position();
+    header.info_offset = ((after + 3) & !3) as u32;
     reader.seek(current)?;
     Ok(header)
 }

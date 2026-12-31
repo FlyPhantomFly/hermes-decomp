@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use hbc_decomp::{
-    create_minimal, emit_hasm_function, format_secrets_report, generate_frida_for_file,
-    inject_stub, parse_hasm_with_context, patch_function_body, patch_string_by_id,
+    assemble_function_hasm, create_minimal, emit_hasm_function, format_secrets_report,
+    generate_frida_for_file, inject_stub, parse_hasm_with_context, patch_string_by_id,
     patch_string_replace, scan_secrets, CreateOptions, FridaHookOptions, InjectStubKind,
     PatchOptions,
 };
@@ -117,14 +117,7 @@ pub fn run_asm(
     let format = load_format(&file, args.format_version)?;
     warn_modern_write(&file);
     let text = std::fs::read_to_string(hasm)?;
-    let insns = parse_hasm_with_context(&text, &format, &file)?;
-    let out = patch_function_body(
-        &mut file,
-        &format,
-        function,
-        &insns,
-        &PatchOptions::default(),
-    )?;
+    let out = assemble_function_hasm(&mut file, &format, function, &text)?;
     std::fs::write(output, out)?;
     eprintln!(
         "Assembled function {function} from {} → {}",

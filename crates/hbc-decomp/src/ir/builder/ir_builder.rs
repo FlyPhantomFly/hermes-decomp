@@ -136,6 +136,11 @@ impl<'a> IRBuilder<'a> {
             if is_iterator_cleanup_handler(instructions, self.format, handler.target) {
                 continue;
             }
+            // A rewrite that drops a function's try blocks leaves their entries
+            // behind with empty ranges: they cover nothing.
+            if handler.start == handler.end {
+                continue;
+            }
             // Hermes never emits an inverted range, but a misread handler table
             // can, and BTreeMap::range panics on one. Drop the handler instead
             // of the whole decompile.

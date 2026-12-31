@@ -351,7 +351,7 @@ pub fn function_info_banner(file: &BytecodeFile, function_id: u32) -> Option<Str
     let eh = file
         .exception_handlers
         .get(&function_id)
-        .map(|v| v.len())
+        .map(|v| v.iter().filter(|h| h.start < h.end).count())
         .unwrap_or(0);
     let eh_str = if eh > 0 {
         format!(" exc_handlers={eh}")

@@ -137,9 +137,8 @@ pub use pipeline::{
 pub use write::{
     assemble_function_hasm, assemble_module, create_minimal, emit_hasm_function,
     encode_function_body, encode_instruction, inject_stub, parse_hasm, parse_hasm_with_context,
-    patch_function_body, patch_function_bytes, patch_string_by_id, patch_string_replace,
-    serialize_file, verify_footer, CreateOptions, HasmModule, InjectStubKind, PatchOptions,
-    SerializeOptions,
+    patch_function_body, patch_string_by_id, patch_string_replace, serialize_file, verify_footer,
+    CreateOptions, HasmModule, InjectStubKind, PatchOptions, SerializeOptions,
 };
 
 pub use frida_hooks::{

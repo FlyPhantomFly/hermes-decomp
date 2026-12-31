@@ -1,6 +1,6 @@
 // Relocation helpers after size-changing edits.
 //
-// Most reloc logic currently lives in `patch::patch_function_bytes` (surgical
+// Most reloc logic currently lives in `patch::body::rewrite_function` (surgical
 // raw image edits). This module holds shared plan types for future rebuilds.
 
 use crate::error::{Error, Result};
@@ -25,7 +25,7 @@ pub fn apply_reloc(_file: &mut BytecodeFile, plan: &RelocPlan) -> Result<()> {
         return Ok(());
     }
     Err(Error::Write(
-        "apply_reloc on structured headers: use patch_function_bytes / finalize_raw_image instead"
+        "apply_reloc on structured headers: use rewrite_function / finalize_raw_image instead"
             .into(),
     ))
 }

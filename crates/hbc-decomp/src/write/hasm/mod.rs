@@ -3,6 +3,7 @@
 
 use crate::file::Instruction;
 
+mod check;
 pub mod emit;
 pub mod parse;
 

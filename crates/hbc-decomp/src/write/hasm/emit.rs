@@ -4,7 +4,8 @@ use crate::error::Result;
 use crate::file::BytecodeFile;
 use crate::opcode::BytecodeFormat;
 
-use super::parse::parse_hasm_with_context;
+use super::check::check_operands;
+use super::parse::{parse_hasm_body, string_ids};
 use super::HasmModule;
 
 // Emit HASM text for a function via the existing disassembler.
@@ -33,8 +34,10 @@ pub fn assemble_function_hasm(
     function_id: u32,
     hasm_text: &str,
 ) -> Result<Vec<u8>> {
-    let insns = parse_hasm_with_context(hasm_text, format, base)?;
-    crate::write::patch::patch_function_body(base, format, function_id, &insns, &Default::default())
+    let body = parse_hasm_body(hasm_text, format, &string_ids(base))?;
+    let original = base.decode_function_instructions(format, function_id)?;
+    check_operands(base, format, function_id, &original, &body)?;
+    crate::write::patch::rewrite_function(base, format, function_id, &body)
 }
 
 // Assemble a whole module against a base file (each function body replaced when present).

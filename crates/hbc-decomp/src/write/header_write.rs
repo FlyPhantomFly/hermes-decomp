@@ -1,6 +1,7 @@
 // Binary writers for HBC headers (legacy layout first).
 
 use crate::error::{Error, Result};
+use crate::format::{FunctionHeader, FLAG_HAS_EXCEPTION_HANDLER, FLAG_OVERFLOWED};
 
 const MAGIC: u64 = 0x1F1903C103BC1FC6;
 
@@ -108,6 +109,132 @@ pub fn patch_legacy_small_header_offset_size(
 // `delta`, reading and rewriting the field in place so it does not depend on
 // any decoded value. Only valid for non-overflowed modern headers, where this
 // field is the real body offset.
+// A position in a small function header has 25 bits: one that no longer fits
+// must not be cut down.
+fn field25(position: i64) -> Result<u128> {
+    if !(0..1 << 25).contains(&position) {
+        return Err(Error::Write(format!(
+            "position {position} does not fit the 25-bit field of a function header"
+        )));
+    }
+    Ok(position as u128)
+}
+
+/// Whether a function's offset, size and info offset fit its small header.
+pub fn fits_small_header(modern: bool, offset: usize, size: usize, info: usize) -> bool {
+    let size_bits = if modern { 14 } else { 15 };
+    offset < 1 << 25 && size < 1 << size_bits && info < 1 << 25
+}
+
+/// Give the function whose small header is at `slot` a large header at the end
+/// of the image, for values the small one cannot hold: in a bundle over 32 MB
+/// a function that moves past that line, or one grown past 16 KB. `header`
+/// carries the new values. Returns where its info section is read from.
+pub fn make_header_large(
+    image: &mut Vec<u8>,
+    slot: usize,
+    header: &FunctionHeader,
+    version: u32,
+) -> Result<usize> {
+    let footer = image
+        .len()
+        .checked_sub(crate::write::footer::FOOTER_LEN)
+        .ok_or_else(|| Error::Write("image too small".into()))?;
+    let at = (footer + 3) & !3;
+    let mut large = vec![0u8; at - footer];
+    let flags = match header {
+        FunctionHeader::Legacy(h) => {
+            for field in [
+                h.offset,
+                h.param_count,
+                h.bytecode_size_in_bytes,
+                h.function_name,
+                // Where this large header is, as the compiler writes it.
+                at as u32,
+                h.frame_size,
+                h.environment_size,
+            ] {
+                large.extend_from_slice(&field.to_le_bytes());
+            }
+            large.push(h.highest_read_cache_index as u8);
+            large.push(h.highest_write_cache_index as u8);
+            large.push(h.flags & !FLAG_OVERFLOWED);
+            h.flags
+        }
+        FunctionHeader::Modern(h) => {
+            for field in [
+                h.offset,
+                h.param_count,
+                h.loop_depth,
+                h.bytecode_size_in_bytes,
+                h.function_name,
+                h.number_reg_count,
+                h.non_ptr_reg_count,
+                h.frame_size,
+            ] {
+                large.extend_from_slice(&field.to_le_bytes());
+            }
+            large.push(h.read_cache_size);
+            large.push(h.write_cache_size);
+            if version < 99 {
+                large.push(h.num_cache_new_object);
+            }
+            large.push(h.private_name_cache_size);
+            large.push(h.flags & !FLAG_OVERFLOWED);
+            h.flags
+        }
+    };
+    let info_at = (footer + large.len() + 3) & !3;
+    // A small legacy header can point at an exception table and debug offsets.
+    // Those of a large header follow it, so they move along.
+    if let FunctionHeader::Legacy(h) = header {
+        if h.info_offset != 0 {
+            let from = (h.info_offset as usize + 3) & !3;
+            let mut length = 16;
+            if h.flags & FLAG_HAS_EXCEPTION_HANDLER != 0 {
+                let count = image
+                    .get(from..from + 4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+                    .ok_or_else(|| Error::Write("the exception table was not found".into()))?;
+                length += 4 + count.saturating_mul(12);
+            }
+            let to = from.saturating_add(length).min(footer);
+            let info = image
+                .get(from..to)
+                .ok_or_else(|| Error::Write("the exception table was not found".into()))?;
+            large.resize(info_at - footer, 0);
+            large.extend_from_slice(info);
+        }
+    }
+    image.splice(footer..footer, large);
+
+    let pointer = u32::try_from(at)
+        .map_err(|_| Error::Write("the bundle is too large for another function header".into()))?
+        as u128;
+    let modern = matches!(header, FunctionHeader::Modern(_));
+    let width = if modern { 12 } else { 16 };
+    let mut bytes = [0u8; 16];
+    bytes[..width].copy_from_slice(
+        image
+            .get(slot..slot + width)
+            .ok_or_else(|| Error::Write("function header slot out of range".into()))?,
+    );
+    let mut bits = u128::from_le_bytes(bytes);
+    if modern {
+        // The compiler leaves nothing but the pointer and this flag here, and
+        // HBC 99 goes wrong when other values stay behind.
+        bits = (pointer & 0x00ff_ffff) | (pointer >> 24) << 46 | u128::from(FLAG_OVERFLOWED) << 88;
+    } else {
+        bits &= !((1u128 << 25) - 1);
+        bits |= pointer & 0xffff;
+        bits &= !(((1u128 << 25) - 1) << 64);
+        bits |= (pointer >> 16) << 64;
+        bits |= u128::from(flags | FLAG_OVERFLOWED) << 120;
+    }
+    image[slot..slot + width].copy_from_slice(&bits.to_le_bytes()[..width]);
+    Ok(info_at)
+}
+
 pub fn shift_modern_small_header_offset(slot: &mut [u8], delta: i64) -> Result<()> {
     if slot.len() < 12 {
         return Err(Error::Write("modern function header slot too small".into()));
@@ -116,7 +243,7 @@ pub fn shift_modern_small_header_offset(slot: &mut [u8], delta: i64) -> Result<(
     bytes[..12].copy_from_slice(&slot[..12]);
     let mut raw = u128::from_le_bytes(bytes);
     let cur = (raw & ((1u128 << 25) - 1)) as i64;
-    let new_offset = (cur + delta) as u128 & ((1u128 << 25) - 1);
+    let new_offset = field25(cur + delta)?;
     raw &= !((1u128 << 25) - 1);
     raw |= new_offset;
     let out = raw.to_le_bytes();
@@ -133,11 +260,11 @@ pub fn shift_legacy_small_header_offsets(slot: &mut [u8], delta: i64) -> Result<
     let mut raw = u128::from_le_bytes(slot[..16].try_into().unwrap());
     let off = (raw & ((1u128 << 25) - 1)) as i64;
     let info = ((raw >> 64) & ((1u128 << 25) - 1)) as i64;
-    let new_off = (off + delta) as u128 & ((1u128 << 25) - 1);
+    let new_off = field25(off + delta)?;
     raw &= !((1u128 << 25) - 1);
     raw |= new_off;
     if info != 0 {
-        let new_info = (info + delta) as u128 & ((1u128 << 25) - 1);
+        let new_info = field25(info + delta)?;
         raw &= !(((1u128 << 25) - 1) << 64);
         raw |= new_info << 64;
     }

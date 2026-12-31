@@ -112,17 +112,22 @@ hermes-decomp inject-stub app.hbc --function 5 --kind log -o app2.hbc
 hermes-decomp create --version 96 -o tiny.hbc
 ```
 
-Legacy files (HBC 96 and below) are fully supported and verified against the real
-Hermes VM. `patch-string` handles both same length edits, done in place, and
-length changes, where it rebuilds the string table and relocates the tail. It
-refuses to patch Hermes packed strings whose storage overlaps another entry.
+#### Editing HASM
 
-Modern files (HBC 97 and above, with 12 byte headers) support only same length
-string patches. Length changing string patches, function resize, `inject-stub`
-resize and `create` fail cleanly on modern files. Those cases need relocation of
-the out of line large function headers, which is not implemented yet. The CLI
-prints a warning when it detects a modern file. Nothing broken is ever written,
-because unsupported cases stop with an error.
+Jump targets, switch cases and `try` ranges are written as `L<n>`. Each follows
+the line `L<n>:`, or the line that starts with that offset where there is no such
+label, so lines can be added and removed. A number, register, string, function or
+cache slot that does not exist or does not fit is refused, and so is a jump that
+cannot reach its label. A function that shares its bytes with an identical one
+gets a copy of its own.
+
+#### What can change length
+
+Function bodies and strings may grow or shrink, both in legacy files (HBC 96 and
+below) and in modern files (HBC 97 and above, with 12 byte headers). A function
+that no longer fits its small header gets a large one. `patch-string` refuses to
+patch Hermes packed strings whose storage overlaps another entry. `inject-stub`
+and `create` are only checked on legacy files.
 
 #### Why modern output cannot be verified inside the Rust tool
 
