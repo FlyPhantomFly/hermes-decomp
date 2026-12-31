@@ -150,4 +150,33 @@ mod tests {
         );
         assert_eq!(bytes[large + 35], header.flags);
     }
+
+    #[test]
+    fn create_minimal_v100_parses() {
+        let bytes = create_minimal(&CreateOptions {
+            version: 100,
+            global_body: Vec::new(),
+            strings: vec!["global".into()],
+        })
+        .expect("create v100");
+        assert!(verify_footer(&bytes));
+        let file = BytecodeFile::parse_auto(&bytes).expect("parse created v100 file");
+        assert_eq!(file.header.version, 100);
+        assert_eq!(file.header.function_count, 1);
+        assert!(matches!(
+            file.header.function_header_layout,
+            crate::format::FunctionHeaderLayout::Modern12
+        ));
+        let crate::format::FunctionHeader::Modern(header) = &file.function_headers[0] else {
+            panic!("v100 uses the modern layout");
+        };
+        assert_eq!(header.flags & 0b11, 0b10, "ProhibitNone from byte 35");
+        assert!(file.exception_handlers.is_empty());
+        let large = header.info_offset as usize - 36;
+        assert_eq!(
+            u32::from_le_bytes(bytes[large..large + 4].try_into().unwrap()),
+            header.offset
+        );
+        assert_eq!(bytes[large + 35], header.flags);
+    }
 }

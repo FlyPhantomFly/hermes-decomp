@@ -102,6 +102,10 @@ paper/
 /runs/
 /out/
 
+# Local sample and report directories, kept out of git.
+/samples/
+/reports/
+
 # Local reports, notes and findings at the repo root. Only the documents
 # below are meant to be published.
 /*.md

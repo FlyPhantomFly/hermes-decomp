@@ -242,10 +242,11 @@ mod released_tables {
             let index = opcode(&format, name).unwrap() as usize;
             format.definitions[index].operand_types.len()
         };
-        assert!(opcode(&format, "Imul").is_some());
+        assert_eq!(opcode(&format, "Imul"), Some(45));
         assert_eq!(operands("NewObjectWithParent"), 3);
         assert_eq!(operands("NewFastArray"), 3);
         assert_eq!(operands("CreateThisForNew"), 4);
+        assert_eq!(operands("CreateThisForSuper"), 5);
         assert_eq!(operands("IteratorClose"), 2);
         let names = builtins_for_version(100);
         assert_eq!(names.len(), 85);

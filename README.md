@@ -2,7 +2,7 @@
 
 [![Build](https://github.com/SymbioticSec/hermes-decomp/actions/workflows/build.yml/badge.svg)](https://github.com/SymbioticSec/hermes-decomp/actions/workflows/build.yml)
 
-Rust decompiler for **Hermes bytecode** (`.hbc`), the JS engine behind React Native. Supports **HBC 40 to 100**. No compiler release emits 100 yet: it is read as built by Hermes `static_h` at `64d47e223980`.
+Rust decompiler for **Hermes bytecode** (`.hbc`), the JS engine behind React Native. Supports **HBC 40 to 100**. No compiler release emits 100 yet: it is read as built by Hermes `static_h` at `64d47e223980`. Later `static_h` builds changed it without changing the number.
 
 ## About this fork
 
